@@ -73,6 +73,10 @@ def parser_checks():
         ('Tap the 2 with LEGS and WINGS', 'parts', 2, None),
         ('Tap the 2 BIGGEST', 'biggest', 2, None),
         ('Tap the 2 monsters WITHOUT WINGS', 'no_wings', 2, None),
+        ("Tap the 2 monsters with NO LEGS. All the others have legs.", 'no_legs', 2, None),
+        ('Tap the 2 monsters with NO ARMS', 'no_arms', 2, None),
+        ('Tap the 2 with LEGS', 'parts', 2, None),
+        ('Tap the 2 monsters with WINGS', 'parts', 2, None),
     ]
     for prompt, task, count, eyes in cases:
         parsed = vision_cv.parse_task_spec(prompt)
@@ -84,9 +88,15 @@ def parser_checks():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('tutorial_html')
+    parser.add_argument('tutorial_html', nargs='?')
+    parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
     parser_checks()
+    if args.selftest:
+        print('parser selftest OK')
+        return 0
+    if not args.tutorial_html:
+        parser.error('tutorial_html is required without --selftest')
     cases = tutorial_cases(args.tutorial_html)
     if len(cases) != 12:
         raise ValueError(f'expected 12 tutorial cases, got {len(cases)}')

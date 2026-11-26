@@ -123,6 +123,24 @@ def limb_energy(crop):
     w = np.maximum(0, rn - 1.0)
     return float((w * (lat + bot)).sum())
 
+def leg_energy(crop):
+    """Protrusion energy strictly below the torso: legs, not wings/arms."""
+    o = radial(crop)
+    if o is None: return 0.0
+    a, rn = o
+    bot = np.maximum(0, np.sin(a)) ** 3
+    w = np.maximum(0, rn - 1.15)
+    return float((w * bot).sum())
+
+def arm_energy(crop):
+    """Lateral protrusion energy: arms/wings-ish stubs, not bottom legs."""
+    o = radial(crop)
+    if o is None: return 0.0
+    a, rn = o
+    lat = np.abs(np.cos(a)) ** 3
+    w = np.maximum(0, rn - 1.15)
+    return float((w * lat).sum())
+
 def stripe_score(crop):
     g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3); gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
@@ -379,9 +397,13 @@ def parse_task_spec(prompt):
         task = 'extra'
     elif 'no wing' in t or 'without wing' in t:
         task = 'no_wings'
+    elif 'no leg' in t or 'without leg' in t:
+        task = 'no_legs'
+    elif 'no arm' in t or 'without arm' in t:
+        task = 'no_arms'
     elif 'same wing' in t:
         task = 'same_wings'
-    elif len(parts) >= 2:
+    elif len(parts) >= 1:
         task = 'parts'
     elif 'eye' in t:
         task = 'eyes'
@@ -496,6 +518,14 @@ def solve(img, ref, prompt):
             scores = np.asarray([armleg_score(c) for c in cs], dtype=float)
             idx, confidence = ranked(scores, count, high=True)
             method = 'armleg_cv'
+        elif required == {'legs'}:
+            scores = np.asarray([leg_energy(c) for c in cs], dtype=float)
+            idx, confidence = ranked(scores, count, high=True)
+            method = 'legs_cv'
+        elif required == {'arms'}:
+            scores = np.asarray([arm_energy(c) for c in cs], dtype=float)
+            idx, confidence = ranked(scores, count, high=True)
+            method = 'arms_cv'
         else:
             if ref is None:
                 return {'ok': False, 'task': task, 'error': 'missing-ref'}
@@ -515,6 +545,27 @@ def solve(img, ref, prompt):
         )
         idx, confidence = ranked(scores, count, high=True)
         method = 'clip_fallback'
+    elif task in ('no_legs', 'no_arms'):
+        key = leg_energy if task == 'no_legs' else arm_energy
+        scores = np.asarray([key(c) for c in cs], dtype=float)
+        idx, confidence = ranked(scores, count, high=False)
+        method = f'{task}_cv'
+        if confidence < 0.5:
+            pos, neg = {
+                'no_legs': ('a cartoon monster with tentacles or a smooth slug body, no legs',
+                            'a cartoon monster standing on two legs'),
+                'no_arms': ('a cartoon monster with no arms, smooth rounded body',
+                            'a cartoon monster with outstretched arms'),
+            }[task]
+            try:
+                clip_scores = clip_similarity(cs, pos, neg)
+            except ImportError:
+                clip_scores = None
+            if clip_scores is not None:
+                c_idx, c_conf = ranked(clip_scores, count, high=True)
+                if c_conf > confidence:
+                    idx, confidence = c_idx, c_conf
+                    method = f'{task}_clip'
     elif task in REFERENCE_TASKS:
         if ref is None:
             return {'ok': False, 'task': task, 'error': 'missing-ref'}
