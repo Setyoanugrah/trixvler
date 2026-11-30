@@ -199,6 +199,22 @@ def vote8(key, imgs, prompt, keyname, numeric, n=1):
     return agg, last
 
 
+def sample_first(key, imgs, prompt, keyname, numeric, tries=2, mt=2600):
+    last = ""
+    import time as _t
+    for i in range(tries):
+        if i:
+            _t.sleep(0.6)
+        try:
+            v, txt = _one8(key, imgs, prompt, keyname, numeric, mt=mt)
+        except Exception:
+            continue
+        last = txt
+        if v is not None:
+            return v, txt
+    return None, last
+
+
 def cells_to_pts(cells):
     return [list(CENTERS[c]) for c in cells]
 
@@ -266,7 +282,7 @@ def solve(scene_b64, ref_b64, prompt, key):
         for pp in parts:
             p = base + ("For each cell answer 1 if the monster clearly has %s, else 0 (use the reference). "
                         'Reply ONLY JSON: {"flag":[0/1 x8]}' % pp)
-            vals, txt = vote8(key, imgs, p, "flag", True, n=1)
+            vals, txt = sample_first(key, imgs, p, "flag", True, tries=2)
             cols[pp] = vals
             last = txt
         if all(cols[pp] and all(isinstance(v, int) for v in cols[pp]) for pp in parts):
@@ -290,7 +306,7 @@ def solve(scene_b64, ref_b64, prompt, key):
         desc, _wt = attr[task]
         p = base + ("For each cell answer 1 if the monster %s, else 0. "
                     'Reply ONLY JSON: {"flag":[0/1 x8]}' % desc)
-        vals, txt = vote8(key, imgs, p, "flag", True)
+        vals, txt = sample_first(key, imgs, p, "flag", True, tries=2)
         if vals and all(isinstance(v, int) for v in vals):
             sel = [i for i, v in enumerate(vals) if (v == 1) == _wt]
             if len(sel) >= 2:
@@ -303,7 +319,7 @@ def solve(scene_b64, ref_b64, prompt, key):
     if task in ("biggest_smallest", "biggest", "smallest"):
         p = base + ("Estimate each monster's overall BODY SIZE 0-100 (bigger number = larger body). "
                     'Reply ONLY JSON: {"size":[s0,s1,s2,s3,s4,s5,s6,s7]}')
-        sz, txt = vote8(key, imgs, p, "size", True)
+        sz, txt = sample_first(key, imgs, p, "size", True, tries=2)
         if sz and all(isinstance(x, int) for x in sz):
             order = sorted(range(8), key=lambda i: sz[i])
             if task == "biggest":
