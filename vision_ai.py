@@ -2,7 +2,21 @@ import sys, json, base64, subprocess, tempfile, os, re, io, time
 from collections import Counter
 
 URL = os.environ.get("CROWLLM_URL", "https://crowllm.com/v1/chat/completions")
-MODEL = os.environ.get("CROWLLM_MODEL", "hy4-flash:free")
+
+
+def _envfile(name):
+    for p in ("/tmp/mc/crowllm.env", "/home/runner/crowllm.env", os.path.expanduser("~/.crowllm.env")):
+        try:
+            for ln in open(p):
+                ln = ln.strip()
+                if ln.startswith(name + "="):
+                    return ln.split("=", 1)[1].strip()
+        except Exception:
+            pass
+    return ""
+
+
+MODEL = _envfile("CROWLLM_MODEL") or os.environ.get("CROWLLM_MODEL") or "nemotron-3.5-super-vl-120b-a12b:free"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 W, H = 450, 280
