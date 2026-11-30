@@ -222,6 +222,24 @@ const server = http.createServer(async (req, res) => {
        prompt: j.prompt || '',
      };
      const timeout = Math.max(30000, Math.min(Number(j.timeout) || 180000, 300000));
+     // monster puzzle (/solve-puzzle only): try crowllm AI first, fall back to CV.
+     if (url === '/solve-puzzle' && (process.env.MCAPTCHA_AI || '1') !== '0' &&
+         (process.env.CROWLLM_KEY || fs.existsSync('/tmp/mc/crowllm.env') || fs.existsSync('/home/runner/crowllm.env'))) {
+       try {
+         const { execFile } = await import('node:child_process');
+         const aiOut = await new Promise((resolve, reject) => {
+           const p = execFile('python3', [path.join(__dir, 'vision_ai.py')], { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+             if (err) return reject(new Error(stderr || err.message));
+             try { resolve(JSON.parse(stdout)); } catch { reject(new Error('bad-output: ' + stdout.slice(0, 120))); }
+           });
+           p.stdin.write(JSON.stringify({ image: input.image, ref: input.ref, prompt: input.prompt }));
+           p.stdin.end();
+         });
+         if (aiOut && aiOut.ok && Array.isArray(aiOut.points) && aiOut.points.length >= 2) {
+           return send(res, 200, { ...aiOut, ms: Date.now() - t0 });
+         }
+       } catch (e) { /* fall through to CV */ }
+     }
      const out = await visionWorker.request(input, timeout);
      return send(res, 200, { ...out, ms: Date.now() - t0 });
    } catch (e) {
