@@ -144,11 +144,13 @@ def call(key, images_b64, prompt, max_tokens=1400):
 
 
 def p_cells(text):
-    m = re.search(r'"cells"\s*:\s*\[([^\]]*)\]', text or "")
-    if m:
-        cs = [int(x) for x in re.findall(r"\d+", m.group(1)) if 0 <= int(x) <= 7]
+    text = text or ""
+    ms = re.findall(r'"cells"\s*:\s*\[([^\]]*)\]', text)
+    if ms:
+        cs = [int(x) for x in re.findall(r"\d+", ms[-1]) if 0 <= int(x) <= 7]
     else:
-        cs = [int(x) for x in re.findall(r"\b([0-7])\b", text or "")]
+        mb = re.findall(r"\[\s*([0-7])\s*,\s*([0-7])\s*\]", text)
+        cs = [int(mb[-1][0]), int(mb[-1][1])] if mb else []
     out = []
     for c in cs:
         if c not in out:
@@ -205,13 +207,13 @@ def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
 
 def _direct(imgs, base, prompt, key, tries=3):
     p = base + ('Choose EXACTLY 2 cell numbers that satisfy the task. '
-                'Reply ONLY: {"cells":[a,b]}')
+                'No explanation. Reply ONLY: {"cells":[a,b]}')
     last = ""
     for i in range(tries):
         if i:
             time.sleep(0.6)
         try:
-            txt = call(key, imgs, p, 700)
+            txt = call(key, imgs, p, 1400)
         except Exception:
             continue
         last = txt
