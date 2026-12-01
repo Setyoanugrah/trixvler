@@ -185,6 +185,42 @@ def finish(cells, task):
             "task": task, "method": "ai-crowllm", "raw": ""}
 
 
+def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
+    last = ""
+    for i in range(tries):
+        if i:
+            time.sleep(0.6)
+        try:
+            txt = call(key, imgs, prompt, mt)
+        except Exception:
+            continue
+        last = txt
+        if not (txt or "").strip():
+            continue
+        val = p_list8(txt, keyname)
+        if val is not None:
+            return val, txt
+    return None, last
+
+
+def _direct(imgs, base, prompt, key, tries=3):
+    p = base + ('Choose EXACTLY 2 cell numbers that satisfy the task. '
+                'Reply ONLY: {"cells":[a,b]}')
+    last = ""
+    for i in range(tries):
+        if i:
+            time.sleep(0.6)
+        try:
+            txt = call(key, imgs, p, 700)
+        except Exception:
+            continue
+        last = txt
+        cs = p_cells(txt)
+        if cs and len(set(cs)) >= 2:
+            return cs, txt
+    return [], last
+
+
 def solve(scene_b64, ref_b64, prompt, key):
     task, eye_n = parse_task(prompt)
     mont = montage_b64(scene_b64)
@@ -192,77 +228,50 @@ def solve(scene_b64, ref_b64, prompt, key):
     ru = ref_uri(ref_b64)
     if ru:
         imgs.append(ru)
+    base = ("Image 1 is a montage of 8 monster cells; each cell has a big yellow number 0-7 at its top-left "
+            "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: " + (prompt or "") + "\n")
 
-    base = ("Image 1 is a labeled montage of a captcha: 8 monster cells, big yellow number 0-7 "
-            "at each cell's top-left (top row 0 1 2 3, bottom row 4 5 6 7). Image 2 (if present) is a reference. "
-            "Instruction: " + (prompt or "") + "\n")
-
-    # ---- EYES: count per cell, pick cells == target ----
     if task == "eyes" and eye_n is not None:
-        p = base + ("Count the EYES (white eyeballs) on each monster carefully. "
-                    "Reply ONLY JSON: {\"counts\":[c0,c1,c2,c3,c4,c5,c6,c7]} with an integer per cell.")
-        txt = call(key, imgs, p)
-        counts = p_list8(txt, "counts")
+        p = base + ('Count white eyeballs in each cell. Reply ONLY {"counts":[c0,c1,c2,c3,c4,c5,c6,c7]} (integers).')
+        counts, txt = _q(imgs, p, key, "counts")
         if counts and all(isinstance(x, int) for x in counts):
             exact = [i for i, c in enumerate(counts) if c == eye_n]
-            if len(exact) >= 2:
-                r = finish(exact[:2], task); r["raw"] = "counts=%s" % counts
-                return r
-            order = sorted(range(8), key=lambda i: (abs(counts[i] - eye_n), i))
-            r = finish(order[:2], task)
+            cells = exact if len(exact) >= 2 else sorted(range(8), key=lambda i: (abs(counts[i] - eye_n), i))
+            r = finish(cells[:2], task)
             if r:
-                r["raw"] = "counts=%s(no exact pair)" % counts
+                r["raw"] = "counts=%s" % counts
                 return r
-        cs = p_cells(txt)
-        r = finish(cs, task)
+        cells, txt = _direct(imgs, base, prompt, key)
+        r = finish(cells, task)
         if r:
-            r["raw"] = txt[:300]
+            r["raw"] = (txt or "")[-300:]
             return r
 
-    # ---- DIFFERENT BODY: classify body per cell, pick minority ----
     if task == "different_body":
-        p = base + ("Most monsters share ONE body shape; exactly 2 have a clearly DIFFERENT body shape "
-                    "(e.g. round/squat/wide vs tall/oval). For each cell output a body class: "
-                    "'round' if the body is roughly as wide as tall (squat/blobby), else 'oval' if clearly taller than wide. "
-                    "Reply ONLY JSON: {\"shape\":[\"oval\",\"round\",... 8 total ...]}.")
-        txt = call(key, imgs, p)
-        shapes = p_list8(txt, "shape")
+        p = base + ("Most monsters share ONE body shape; exactly 2 differ. For each cell write 'round' if the body "
+                    "is roughly as wide as tall else 'oval'. Reply ONLY {\"shape\":[8 values]}.")
+        shapes, txt = _q(imgs, p, key, "shape")
         if shapes and all(isinstance(s, str) for s in shapes):
             shapes = [s.lower() for s in shapes]
             cnt = Counter(shapes)
-            if len(cnt) == 2:
-                (maj, _), (mino, mn) = cnt.most_common()
-                if mn == 2:
-                    cells = [i for i, s in enumerate(shapes) if s == mino]
-                    r = finish(cells, task); r["raw"] = "shape=%s" % shapes
-                    return r
             if len(cnt) >= 2:
-                (maj, _), (mino, mn) = cnt.most_common()
+                (mino, _) = cnt.most_common()[-1]
                 cells = [i for i, s in enumerate(shapes) if s == mino]
                 if len(cells) >= 2:
-                    r = finish(cells[:2], task); r["raw"] = "shape=%s" % shapes
-                    return r
-        cs = p_cells(txt)
-        r = finish(cs, task)
+                    r = finish(cells[:2], task)
+                    if r:
+                        r["raw"] = "shape=%s" % shapes
+                        return r
+        cells, txt = _direct(imgs, base, prompt, key)
+        r = finish(cells, task)
         if r:
-            r["raw"] = txt[:300]
+            r["raw"] = (txt or "")[-300:]
             return r
 
-    # ---- GENERIC: describe briefly then pick 2 ----
-    p = base + ("Think cell by cell (eyes, body shape, parts). Then choose EXACTLY 2 cells that best match. "
-                'Reply ONLY final JSON: {"cells":[a,b]}')
-    txt = call(key, imgs, p)
-    cs = p_cells(txt)
-    r = finish(cs, task)
+    cells, txt = _direct(imgs, base, prompt, key)
+    r = finish(cells, task)
     if r:
-        r["raw"] = txt[-300:]
-        return r
-    # last retry: ultra-strict
-    p2 = base + 'Answer now with ONLY JSON {"cells":[a,b]}, exactly two different numbers 0-7.'
-    txt2 = call(key, imgs, p2, max_tokens=400)
-    r = finish(p_cells(txt2), task)
-    if r:
-        r["raw"] = txt2[:300]
+        r["raw"] = (txt or "")[-300:]
         return r
     return None
 
