@@ -1,0 +1,48 @@
+name: satoshifaucet
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Deps
+        run: |
+          python3 -m pip install -q curl_cffi patchright requests
+          python3 -m patchright install --with-deps chromium
+
+      - name: Claim
+        env:
+          SF_COOKIE: ${{ secrets.SF_COOKIE }}
+          CROWLLM_KEY: ${{ secrets.CROWLLM_KEY }}
+          SF_COIN: ${{ vars.SF_COIN }}
+        run: |
+          COIN="${SF_COIN:-sol}"
+          if [ -z "${SF_COOKIE:-}" ]; then
+            echo "SF_COOKIE secret kosong — isi cookie browser yang sudah login."
+            exit 1
+          fi
+          SF_RUNS=12 SF_DELAY=240 xvfb-run -a python3 sf_claimer.py "$SF_COOKIE" "$COIN"
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sf-log
+          path: |
+            sf_claim_resp.html
+            sf_dump.html
+          if-no-files-found: ignore

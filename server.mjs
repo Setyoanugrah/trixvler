@@ -247,6 +247,30 @@ const server = http.createServer(async (req, res) => {
    }
   }
 
+  if (req.method === 'POST' && url === '/solve-cosmos') {
+   if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
+   const t0 = Date.now();
+   try {
+     const body = await readBody(req);
+     const j = JSON.parse(body.toString('utf8'));
+     if (!j.image) return send(res, 400, { error: 'missing-image' });
+     const { execFile } = await import('node:child_process');
+     const input = JSON.stringify({ image: (j.image || '').replace(/^data:image\/\w+;base64,/, '') });
+     const out = await new Promise((resolve, reject) => {
+       const p = execFile('python3', [path.join(__dir, 'vision_cosmos.py')],
+         { maxBuffer: 16 * 1024 * 1024, timeout: 180000 }, (err, stdout, stderr) => {
+           if (err) return reject(new Error(stderr || err.message));
+           try { resolve(JSON.parse(stdout)); } catch { reject(new Error('bad-output: ' + stdout.slice(0, 120))); }
+         });
+       p.stdin.write(input);
+       p.stdin.end();
+     });
+     return send(res, 200, { ...out, ms: Date.now() - t0 });
+   } catch (e) {
+     return send(res, 502, { ok: false, error: e.message, ms: Date.now() - t0 });
+   }
+  }
+
   if (req.method === 'POST' && url === '/vision-ai') {
    if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
    const t0 = Date.now();
