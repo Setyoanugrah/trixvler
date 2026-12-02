@@ -63,7 +63,7 @@ def ask(img, model):
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
         out = subprocess.run(
-            ["curl", "-s", "--max-time", "120", URL,
+            ["curl", "-s", "--max-time", "60", URL,
              "-H", "Authorization: Bearer " + KEY, "-H", "Content-Type: application/json",
              "-H", "User-Agent: " + UA, "-d", "@" + pf],
             capture_output=True, text=True).stdout
@@ -81,15 +81,21 @@ def main():
     if not img:
         print(json.dumps({"ok": False, "error": "missing-image", "pts": []}))
         return
-    for attempt in range(6):
-        for model in (MODEL, "step-5-preview:free"):
-            try:
-                pts = parse(ask(img, model))
-                if pts:
-                    print(json.dumps({"ok": True, "pts": pts, "method": "ai-crowllm", "model": model}))
-                    return
-            except Exception:
-                pass
+    # step-5 dulu (cepat, ~2s); nemotron/env hanya fallback. Maks 2 request
+    # karena crowllm free = 30 req/menit dan request gagal ikut dihitung.
+    first = "step-5-preview:free"
+    models = [first] + ([MODEL] if MODEL and MODEL != first else [])
+    for model in models:
+        try:
+            txt = ask(img, model)
+            if "Rate limit" in txt:
+                continue
+            pts = parse(txt)
+            if pts:
+                print(json.dumps({"ok": True, "pts": pts, "method": "ai-crowllm", "model": model}))
+                return
+        except Exception:
+            pass
     print(json.dumps({"ok": False, "error": "no-3-pts", "pts": []}))
 
 
