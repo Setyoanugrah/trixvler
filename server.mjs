@@ -98,6 +98,7 @@ class JsonLineWorker {
   }
 }
 
+const satoshiWorker = new JsonLineWorker(path.join(__dir, 'satoshi_cv.py'));
 const visionWorker = new JsonLineWorker(path.join(__dir, 'vision_cv.py'));
 
 const stats = { total: 0, local: 0, ai: 0, tie: 0, rcTotal: 0, rcOk: 0, tsTotal: 0, tsOk: 0, msSum: 0 };
@@ -289,6 +290,27 @@ const server = http.createServer(async (req, res) => {
       p.stdin.write(input); p.stdin.end();
     });
     return send(res, 200, { ...out, ms: Date.now() - t0 });
+   } catch (e) {
+    return send(res, 502, { ok: false, error: e.message, ms: Date.now() - t0 });
+   }
+  }
+
+  if (req.method === 'POST' && (url === '/solve-satoshi' || url === '/satoshi')) {
+   if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
+   const t0 = Date.now();
+   try {
+     const body = await readBody(req);
+     const j = JSON.parse(body.toString('utf8'));
+     if (!j.image) return send(res, 400, { error: 'missing-image' });
+     const strip = s => (s || '').replace(/^data:image\/\w+;base64,/, '');
+     const input = {
+       image: strip(j.image),
+       refs: (j.refs || []).map(strip),
+       order: j.order || 3,
+     };
+     const timeout = Math.max(30000, Math.min(Number(j.timeout) || 180000, 300000));
+     const out = await satoshiWorker.request(input, timeout);
+     return send(res, 200, { ...out, ms: Date.now() - t0 });
    } catch (e) {
     return send(res, 502, { ok: false, error: e.message, ms: Date.now() - t0 });
    }
