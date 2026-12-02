@@ -5,7 +5,7 @@ import json, os, re, subprocess, sys, tempfile
 URL = "https://crowllm.com/v1/chat/completions"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
 KEY = ""
-MODEL = "MiniCPM-V-4.7-35B-A3B-uncensored:free"
+MODEL = "nemotron-3.5-super-vl-120b-a12b:free"
 for pf in ("/tmp/mc/crowllm.env", "/home/runner/crowllm.env", os.path.expanduser("~/.crowllm.env")):
     try:
         for ln in open(pf):
@@ -81,10 +81,10 @@ def main():
     if not img:
         print(json.dumps({"ok": False, "error": "missing-image", "pts": []}))
         return
-    # MiniCPM-V dulu (JSON bersih, ~13s), step-5 fallback. Maks 2 request.
-    first = "MiniCPM-V-4.7-35B-A3B-uncensored:free"
+    # nemotron VL saja.
+    first = "nemotron-3.5-super-vl-120b-a12b:free"
     models = [first]
-    for m in (MODEL, "step-5-preview:free"):
+    for m in (MODEL,):
         if m and m not in models:
             models.append(m)
     for model in models:
