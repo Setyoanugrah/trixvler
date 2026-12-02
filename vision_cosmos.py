@@ -54,7 +54,7 @@ def parse(txt):
 
 
 def ask(img, model):
-    body = {"model": model, "temperature": 0, "max_tokens": 300,
+    body = {"model": model, "temperature": 0, "max_tokens": 1000,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": PROMPT},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img}}]}]}
@@ -63,7 +63,7 @@ def ask(img, model):
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
         out = subprocess.run(
-            ["curl", "-s", "--max-time", "60", URL,
+            ["curl", "-s", "--max-time", "90", URL,
              "-H", "Authorization: Bearer " + KEY, "-H", "Content-Type: application/json",
              "-H", "User-Agent: " + UA, "-d", "@" + pf],
             capture_output=True, text=True).stdout
@@ -81,10 +81,12 @@ def main():
     if not img:
         print(json.dumps({"ok": False, "error": "missing-image", "pts": []}))
         return
-    # step-5 dulu (cepat, ~2s); nemotron/env hanya fallback. Maks 2 request
-    # karena crowllm free = 30 req/menit dan request gagal ikut dihitung.
-    first = "step-5-preview:free"
-    models = [first] + ([MODEL] if MODEL and MODEL != first else [])
+    # nemotron VL dulu (sesuai permintaan), step-5 fallback. Maks 2 request.
+    first = "nemotron-3.5-super-vl-120b-a12b:free"
+    models = [first]
+    for m in (MODEL, "step-5-preview:free"):
+        if m and m not in models:
+            models.append(m)
     for model in models:
         try:
             txt = ask(img, model)
