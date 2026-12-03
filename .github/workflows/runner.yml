@@ -92,6 +92,8 @@ jobs:
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           CROWLLM_KEY: ${{ secrets.CROWLLM_KEY }}
           CROWLLM_MODEL: ${{ vars.CROWLLM_MODEL }}
+          HCN_KEY: ${{ secrets.HCN_KEY }}
+          BANSOS_KEY: ${{ secrets.BANSOS_KEY }}
           MCAPTCHA_AI: ${{ vars.MCAPTCHA_AI }}
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
