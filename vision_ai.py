@@ -467,14 +467,18 @@ def solve_order3_cv(scene_b64, ref_b64):
 
 
 CLASSIFY_PROMPT = (
-    "There are 3 rows. In EACH row the LEFT tile is the REFERENCE (labeled REF1/REF2/REF3). "
-    "The three tiles to its right are candidate 3D objects labeled 1,2,3. Exactly ONE candidate "
-    "is the SAME 3D solid as that row's reference, shown rotated/recoloured; the others are "
-    "different solids that look similar. Judge by 3D STRUCTURE: flat face vs ridged/folded face, "
-    "presence and position of a notch/tab/chamfer, number of faces and symmetry. IGNORE colour and "
-    "2D outline orientation. A clean flat triangle differs from a ridged arrowhead; a clean plus "
-    "differs from a plus with a notch. Reply ONLY JSON: {\"r1\":1,\"r2\":1,\"r3\":1} where each "
-    "value is the candidate number (1-3) identical to that row's reference."
+    "There are 3 rows. In EACH row the LEFT tile is the REFERENCE (labeled REF1/REF2/REF3), a flat "
+    "2D outline. The tiles to its right are candidate 3D objects, numbered 1..{N} from left to right. "
+    "Exactly ONE candidate in each row is the SAME 3D SOLID as that row's reference, shown rotated in "
+    "3D and recoloured; the rest are DIFFERENT solids.\n"
+    "CRITICAL: do NOT choose by 2D outline similarity. The wrong candidates are deliberately drawn to "
+    "resemble the reference's outline, and the correct one may be rotated so heavily that its 2D "
+    "outline looks LESS similar. Silhouette is a trap.\n"
+    "Decide by 3D STRUCTURE that survives rotation: relative proportions of the flat face, the "
+    "number/position of notches, tabs, chamfers and ridges, thickness/bevel arrangement, and symmetry "
+    "of the solid. Match the reference's STRUCTURE to the candidate's STRUCTURE.\n"
+    "Reply ONLY JSON: {\"r1\":<n>,\"r2\":<n>,\"r3\":<n>} where each value is the candidate number "
+    "(1..{N}) whose solid is the same as that row's reference."
 )
 
 
@@ -530,7 +534,8 @@ def _cv_sheet(sc, rf, short):
     import cv2
     T, TI = 250, 216
     cw = rf.shape[1] // 3
-    sheet = np.full((T * 3 + 8, T * 4, 3), 255, np.uint8)
+    maxc = max(len(s) for s in short) if short else 3
+    sheet = np.full((T * 3 + 8, T * (maxc + 1), 3), 255, np.uint8)
     for i, scored in enumerate(short):
         rimg = cv2.resize(rf[:, i * cw:(i + 1) * cw], (TI, TI), interpolation=cv2.INTER_LANCZOS4)
         y = i * T + 28
@@ -582,10 +587,12 @@ def solve_order3_vlm(scene_b64, ref_b64, key):
         short = []
         for rc in refs:
             ra = _cv_resample(_cv_pts_norm(rc), 80)
-            scored = sorted([(_cv_chamfer(ra, c), cx, cy) for c, cx, cy, a in objs])[:3]
+            scored = sorted([(_cv_chamfer(ra, c), cx, cy) for c, cx, cy, a in objs])[:8]
             if not scored:
                 return None
             short.append(scored)
+        n_cand = max(len(s) for s in short)
+        prompt = CLASSIFY_PROMPT.replace("{N}", str(n_cand))
         png = _cv_sheet(sc, rf, short)
         if not png:
             return None
@@ -595,7 +602,7 @@ def solve_order3_vlm(scene_b64, ref_b64, key):
 
         def _ask(m):
             try:
-                return m, call(key, [uri], CLASSIFY_PROMPT, 120, model=m, timeout=55)
+                return m, call(key, [uri], prompt, 200, model=m, timeout=55)
             except Exception:
                 return m, ""
 
