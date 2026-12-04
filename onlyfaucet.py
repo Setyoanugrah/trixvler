@@ -40,6 +40,10 @@ DEFAULT_UA = ("Mozilla/5.0 (Linux; Android 15; 23021RAA2Y Build/AQ3A.240829.003;
               "Mobile Safari/537.36")
 
 
+class PuzzleSkip(Exception):
+    """Solver menandai scene ini low-confidence -> jangan submit (hindari penalty)."""
+
+
 def log(*a):
     print(f"[{time.strftime('%H:%M:%S')}]", *a, flush=True)
 
@@ -252,6 +256,8 @@ def solve_scene(s, instruksi):
         raise RuntimeError(f"trixvler vision {rr.status_code}: {rr.text[:200]}")
     j = rr.json()
     log("vision:", j)
+    if j.get("submit") is False or j.get("gated"):
+        raise PuzzleSkip(str(j.get("error") or j.get("reason") or "low-confidence")[:120])
     if not j.get("ok") or not j.get("answer"):
         raise RuntimeError("vision gagal: " + str(j)[:120])
     if str(j.get("answer", "")).count(";") < 2:
@@ -364,6 +370,9 @@ def claim_attempt(cfg, args):
     if captcha_needed:
         try:
             answer, task, method = solve_scene(s, "")
+        except PuzzleSkip as e:
+            log(f"captcha low-confidence ({e}) -> skip tanpa submit")
+            return 'skip'
         except Exception as e:
             if 'blocked' in str(e).lower():
                 log("captcha_image BLOCKED (rate-limit) -> backoff")

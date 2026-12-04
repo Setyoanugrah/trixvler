@@ -124,7 +124,7 @@ def ref_uri(ref_b64):
     return "data:%s;base64,%s" % (mime, ref_b64)
 
 
-def call(key, images_b64, prompt, max_tokens=1400, model=None):
+def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
     content = [{"type": "text", "text": prompt}]
     for b in images_b64:
         content.append({"type": "image_url", "image_url": {"url": b}})
@@ -134,7 +134,7 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None):
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
-        out = subprocess.run(["curl", "-sS", "--max-time", "115", "-X", "POST", URL,
+        out = subprocess.run(["curl", "-sS", "--max-time", str(timeout), "-X", "POST", URL,
             "-H", "Authorization: Bearer " + key, "-H", "Content-Type: application/json",
             "-H", "User-Agent: " + UA, "--data-binary", "@" + tmp],
             capture_output=True, text=True).stdout
@@ -253,13 +253,18 @@ def _is_order3(prompt, ref_b64):
 
 
 ORDER3_PROMPT = (
-    "Image 1 is the SCENE (450x280 px). Image 2 shows THREE reference silhouettes "
-    "labelled 1, 2, 3 from left to right. The references are drawn in 3D with edges/"
-    "shading; match by SHAPE ONLY, ignore colour, tilt and rotation. In Image 1 find "
-    "the shape matching reference 1, then the shape matching reference 2, then the "
-    "shape matching reference 3. Return the CENTER pixel of each matching shape in "
-    "Image 1's 450x280 coordinate space, IN THAT ORDER. Each point must land on a "
-    "distinct shape. Reply ONLY JSON: {\"pts\":[[x1,y1],[x2,y2],[x3,y3]]}"
+    "Image 1 is the SCENE (450x280 px). Image 2 shows THREE reference objects numbered "
+    "1, 2, 3 from left to right. This is a 3D-STRUCTURE matching task, NOT a flat 2D "
+    "outline/silhouette match. Each reference and each scene object is the same kind of "
+    "solid 3D body seen from a different angle and colour. For each reference, first "
+    "identify its 3D solid: number of faces, flat faces vs beveled/chamfered faces, any "
+    "convex tab/protrusion or concave notch, and its symmetry. Then in Image 1 find the "
+    "object that is the IDENTICAL 3D solid (same faces, bevels, tab/notch), even though it "
+    "is rotated and coloured differently. Do not match the 2D projected outline. Look-alikes "
+    "differ only by a small bevel, an extra facet, or a notch-vs-tab, so inspect the solid "
+    "structure carefully. Return the CENTER pixel of the matching object for reference 1, "
+    "then 2, then 3, in that order, each on a distinct object. Reply ONLY JSON: "
+    "{\"pts\":[[x1,y1],[x2,y2],[x3,y3]]}"
 )
 
 
@@ -327,7 +332,327 @@ def _ask_order3(model, imgs, key):
         return ""
 
 
+def _cv_decode(b64):
+    import numpy as np
+    import cv2
+    s = b64 or ""
+    if s.strip().lower().startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    raw = base64.b64decode(s)
+    return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+
+
+def _cv_scene_objs(sc):
+    import numpy as np
+    import cv2
+    hsv = cv2.cvtColor(sc, cv2.COLOR_BGR2HSV)
+    v = hsv[:, :, 2]
+    m = (((hsv[:, :, 1] > 70) & (v > 45))).astype(np.uint8) * 255
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    objs = []
+    for c in cs:
+        a = cv2.contourArea(c)
+        x, y, w, h = cv2.boundingRect(c)
+        if a < 450 or w < 22 or h < 22 or w > 230 or h > 190:
+            continue
+        mm = np.zeros(m.shape, np.uint8)
+        cv2.drawContours(mm, [c], -1, 255, -1)
+        darkfrac = float(cv2.countNonZero((v < 110) & (mm > 0))) / max(1, a)
+        if darkfrac < 0.015:
+            continue
+        mo = cv2.moments(c)
+        if mo["m00"] == 0:
+            continue
+        objs.append((c, int(mo["m10"] / mo["m00"]), int(mo["m01"] / mo["m00"]), a))
+    return objs
+
+
+def _cv_ref_conts(rf):
+    import numpy as np
+    import cv2
+    h, w = rf.shape[:2]
+    cw = w // 3
+    out = []
+    for i in range(3):
+        cell = rf[:, i * cw:(i + 1) * cw]
+        h2 = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV)
+        m = (((h2[:, :, 2] > 120) & (h2[:, :, 1] < 110))).astype(np.uint8) * 255
+        cc, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cc = [c for c in cc if cv2.contourArea(c) > 300]
+        if not cc:
+            out.append(None)
+            continue
+        cc.sort(key=cv2.contourArea, reverse=True)
+        out.append(cc[0])
+    return out
+
+
+def _cv_norm(contour, N=128, R=52.0):
+    import numpy as np
+    import cv2
+    import math
+    p = contour.reshape(-1, 2).astype(np.float64)
+    mo = cv2.moments(contour)
+    cx, cy = mo["m10"] / mo["m00"], mo["m01"] / mo["m00"]
+    p = p - [cx, cy]
+    rms = math.sqrt(float(np.mean(np.sum(p * p, axis=1)))) or 1.0
+    p = p * (R / rms) + N / 2.0
+    img = np.zeros((N, N), np.uint8)
+    cv2.fillPoly(img, [p.astype(np.int32)], 255)
+    return img
+
+
+def _cv_iou(rc, oc, N=128):
+    import numpy as np
+    import cv2
+    a = _cv_norm(rc, N)
+    b0 = _cv_norm(oc, N)
+    best = 0.0
+    for ang in range(0, 360, 5):
+        Mx = cv2.getRotationMatrix2D((N / 2, N / 2), ang, 1.0)
+        b = cv2.warpAffine(b0, Mx, (N, N), flags=cv2.INTER_NEAREST)
+        inter = cv2.countNonZero(cv2.bitwise_and(a, b))
+        uni = cv2.countNonZero(cv2.bitwise_or(a, b))
+        if uni:
+            val = inter / uni
+            if val > best:
+                best = val
+    return best
+
+
+def solve_order3_cv(scene_b64, ref_b64):
+    try:
+        import cv2  # noqa: F401
+        import numpy as np  # noqa: F401
+    except Exception:
+        return None
+    try:
+        sc = _cv_decode(scene_b64)
+        rf = _cv_decode(ref_b64)
+        if sc is None or rf is None:
+            return None
+        objs = _cv_scene_objs(sc)
+        refs = _cv_ref_conts(rf)
+        if len(objs) < 3 or any(r is None for r in refs):
+            return None
+        picks = []
+        details = []
+        for rc in refs:
+            scored = [(_cv_iou(rc, c), cx, cy) for c, cx, cy, a in objs]
+            scored.sort(key=lambda t: t[0], reverse=True)
+            chosen = None
+            for s, cx, cy in scored:
+                if all(abs(cx - px) + abs(cy - py) > 18 for px, py in picks):
+                    chosen = (s, cx, cy)
+                    break
+            if chosen is None:
+                return None
+            second = 0.0
+            for s, cx, cy in scored:
+                if (cx, cy) != (chosen[1], chosen[2]):
+                    second = s
+                    break
+            picks.append((chosen[1], chosen[2]))
+            details.append({"iou": round(chosen[0], 3),
+                            "margin": round(chosen[0] - second, 3),
+                            "xy": [chosen[1], chosen[2]]})
+        if len({tuple(p) for p in picks}) < 3 or min(d["iou"] for d in details) < 0.55:
+            return None
+        return {"ok": True, "points": [[int(x), int(y)] for x, y in picks],
+                "answer": ";".join("%d,%d" % (x, y) for x, y in picks),
+                "task": "order3", "method": "cv-rot", "cv": details}
+    except Exception:
+        return None
+
+
+CLASSIFY_PROMPT = (
+    "There are 3 rows. In EACH row the LEFT tile is the REFERENCE (labeled REF1/REF2/REF3). "
+    "The three tiles to its right are candidate 3D objects labeled 1,2,3. Exactly ONE candidate "
+    "is the SAME 3D solid as that row's reference, shown rotated/recoloured; the others are "
+    "different solids that look similar. Judge by 3D STRUCTURE: flat face vs ridged/folded face, "
+    "presence and position of a notch/tab/chamfer, number of faces and symmetry. IGNORE colour and "
+    "2D outline orientation. A clean flat triangle differs from a ridged arrowhead; a clean plus "
+    "differs from a plus with a notch. Reply ONLY JSON: {\"r1\":1,\"r2\":1,\"r3\":1} where each "
+    "value is the candidate number (1-3) identical to that row's reference."
+)
+
+
+def _cv_pts_norm(c, R=50.0):
+    import numpy as np
+    import cv2
+    import math
+    p = c.reshape(-1, 2).astype(np.float64)
+    mo = cv2.moments(c)
+    p = p - [mo["m10"] / mo["m00"], mo["m01"] / mo["m00"]]
+    rms = math.sqrt(float(np.mean(np.sum(p * p, axis=1)))) or 1.0
+    return p * (R / rms)
+
+
+def _cv_resample(p, n=80):
+    import numpy as np
+    q = p.copy()
+    if np.allclose(q[0], q[-1]):
+        q = q[:-1]
+    seg = np.r_[q, q[:1]]
+    d = np.sqrt(((seg[1:] - seg[:-1]) ** 2).sum(1))
+    L = d.sum()
+    if L <= 0:
+        return p[:n]
+    cum = np.r_[0, np.cumsum(d)]
+    ts = np.linspace(0, L, n, endpoint=False)
+    idx = np.clip(np.searchsorted(cum, ts) - 1, 0, len(d) - 1)
+    f = (ts - cum[idx]) / np.maximum(d[idx], 1e-9)
+    return seg[idx] + f[:, None] * (seg[idx + 1] - seg[idx])
+
+
+def _cv_chamfer(ra, oc):
+    import numpy as np
+    import math
+    ob = _cv_resample(_cv_pts_norm(oc), 80)
+    best = 9.0
+    for ang in range(0, 360, 5):
+        a = math.radians(ang)
+        cs, sn = math.cos(a), math.sin(a)
+        r = ob @ np.array([[cs, sn], [-sn, cs]])
+        for s in (0.9, 0.95, 1.0, 1.05, 1.1):
+            b = r * s
+            D = np.sqrt(((ra[:, None, :] - b[None, :, :]) ** 2).sum(2))
+            E = np.sqrt(((b[:, None, :] - ra[None, :, :]) ** 2).sum(2))
+            ch = (D.min(1).mean() + E.min(1).mean()) / 100.0
+            if ch < best:
+                best = ch
+    return best
+
+
+def _cv_sheet(sc, rf, short):
+    import numpy as np
+    import cv2
+    T, TI = 250, 216
+    cw = rf.shape[1] // 3
+    sheet = np.full((T * 3 + 8, T * 4, 3), 255, np.uint8)
+    for i, scored in enumerate(short):
+        rimg = cv2.resize(rf[:, i * cw:(i + 1) * cw], (TI, TI), interpolation=cv2.INTER_LANCZOS4)
+        y = i * T + 28
+        sheet[y:y + TI, 5:5 + TI] = rimg
+        cv2.putText(sheet, "REF%d" % (i + 1), (6, i * T + 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 200), 2)
+        for j, (_, cx, cy) in enumerate(scored):
+            r = 60
+            b = (max(0, cx - r), max(0, cy - r), min(sc.shape[1], cx + r), min(sc.shape[0], cy + r))
+            im = sc[b[1]:b[3], b[0]:b[2]]
+            s = max(im.shape[0], im.shape[1])
+            sq = np.full((s, s, 3), 245, np.uint8)
+            oy = (s - im.shape[0]) // 2
+            ox = (s - im.shape[1]) // 2
+            sq[oy:oy + im.shape[0], ox:ox + im.shape[1]] = im
+            tile = cv2.resize(sq, (TI, TI), interpolation=cv2.INTER_LANCZOS4)
+            x = (j + 1) * T + 5
+            sheet[y:y + TI, x:x + TI] = tile
+            cv2.putText(sheet, str(j + 1), (x + 4, i * T + 24),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 200), 2)
+    ok, buf = cv2.imencode(".png", sheet)
+    return base64.b64encode(buf.tobytes()).decode() if ok else None
+
+
+def _parse_rows(txt):
+    out = {}
+    for k in ("r1", "r2", "r3"):
+        m = re.search(r'"%s"\s*:\s*([1-9])' % k, txt or "")
+        if m:
+            out[k] = int(m.group(1))
+    return out
+
+
+def solve_order3_vlm(scene_b64, ref_b64, key):
+    try:
+        import cv2  # noqa: F401
+        import numpy as np  # noqa: F401
+    except Exception:
+        return None
+    try:
+        sc = _cv_decode(scene_b64)
+        rf = _cv_decode(ref_b64)
+        if sc is None or rf is None:
+            return None
+        objs = _cv_scene_objs(sc)
+        refs = _cv_ref_conts(rf)
+        if len(objs) < 3 or any(r is None for r in refs):
+            return None
+        short = []
+        for rc in refs:
+            ra = _cv_resample(_cv_pts_norm(rc), 80)
+            scored = sorted([(_cv_chamfer(ra, c), cx, cy) for c, cx, cy, a in objs])[:3]
+            if not scored:
+                return None
+            short.append(scored)
+        png = _cv_sheet(sc, rf, short)
+        if not png:
+            return None
+        uri = "data:image/png;base64," + png
+        votes = {}
+        raws = {}
+
+        def _ask(m):
+            try:
+                return m, call(key, [uri], CLASSIFY_PROMPT, 120, model=m, timeout=55)
+            except Exception:
+                return m, ""
+
+        with ThreadPoolExecutor(max_workers=max(1, len(MODELS))) as ex:
+            futs = [ex.submit(_ask, m) for m in MODELS]
+            for f in futs:
+                try:
+                    m, txt = f.result(timeout=65)
+                except Exception:
+                    continue
+                raws[m] = (txt or "")[-60:]
+                for k, v in _parse_rows(txt).items():
+                    votes.setdefault(k, []).append(v)
+        if not votes:
+            return None
+        GATE_MARGIN = 0.025
+        picks = []
+        gate = []
+        confident = True
+        for ri in range(3):
+            vs = votes.get("r%d" % (ri + 1), [])
+            if not vs:
+                return None
+            cnt = Counter(vs)
+            idx, top_count = cnt.most_common(1)[0]
+            idx -= 1
+            if idx < 0 or idx >= len(short[ri]):
+                return None
+            sc = short[ri]
+            margin = float(sc[1][0] - sc[0][0]) if len(sc) > 1 else 9.0
+            vote_ok = bool(top_count >= 2)
+            override = bool(idx >= 1)
+            slot_ok = bool(vote_ok and (margin >= GATE_MARGIN or override))
+            if not slot_ok:
+                confident = False
+            gate.append({"ref": ri + 1, "chosen": idx + 1, "margin": round(margin, 4),
+                         "override": override, "votes": vs, "ok": slot_ok})
+            _, cx, cy = sc[idx]
+            picks.append((cx, cy))
+        if len({tuple(p) for p in picks}) < 3:
+            return None
+        return {"ok": True, "submit": confident,
+                "points": [[int(x), int(y)] for x, y in picks],
+                "answer": ";".join("%d,%d" % (x, y) for x, y in picks),
+                "task": "order3", "method": "cv-vlm", "votes": votes,
+                "gate": gate, "raws": raws}
+    except Exception:
+        return None
+
+
 def solve_order3(scene_b64, ref_b64, key):
+    r = solve_order3_vlm(scene_b64, ref_b64, key)
+    if r:
+        return r
+    cv = solve_order3_cv(scene_b64, ref_b64)
+    if cv:
+        return cv
     imgs = [_data_uri(scene_b64), _data_uri(ref_b64)]
     results = []
     raws = {}
