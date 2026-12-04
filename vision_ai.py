@@ -1,5 +1,6 @@
 import sys, json, base64, subprocess, tempfile, os, re, io, time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
 
@@ -19,6 +20,13 @@ def _envfile(name):
 MODEL = (_envfile("BANSOS_MODEL") or os.environ.get("BANSOS_MODEL")
          or (os.environ.get("BANSOS_MODELS", "").split(",")[0].strip())
          or "qwen4-max")
+
+_ENSEMBLE = (os.environ.get("BANSOS_MODELS")
+             or "qwen4-max,kimi-k3.1-pro,claude-fable-5.2")
+MODELS = []
+for _m in [MODEL] + [x.strip() for x in _ENSEMBLE.split(",") if x.strip()]:
+    if _m and _m not in MODELS:
+        MODELS.append(_m)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 W, H = 450, 280
@@ -116,11 +124,11 @@ def ref_uri(ref_b64):
     return "data:%s;base64,%s" % (mime, ref_b64)
 
 
-def call(key, images_b64, prompt, max_tokens=1400):
+def call(key, images_b64, prompt, max_tokens=1400, model=None):
     content = [{"type": "text", "text": prompt}]
     for b in images_b64:
         content.append({"type": "image_url", "image_url": {"url": b}})
-    body = {"model": MODEL, "temperature": 0, "max_tokens": max_tokens,
+    body = {"model": model or MODEL, "temperature": 0, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": content}]}
     fd, tmp = tempfile.mkstemp(suffix=".json", prefix="crow-")
     try:
@@ -225,7 +233,130 @@ def _direct(imgs, base, prompt, key, tries=3):
     return [], last
 
 
+def _data_uri(b64, default="jpeg"):
+    if b64.startswith("/9j/"):
+        mime = "jpeg"
+    elif b64.startswith("iVBOR"):
+        mime = "png"
+    elif b64.startswith("UklGR"):
+        mime = "webp"
+    else:
+        mime = default
+    return "data:image/%s;base64,%s" % (mime, b64)
+
+
+def _is_order3(prompt, ref_b64):
+    t = (prompt or "").lower()
+    if "in order" in t or "these 3" in t or "3 shapes" in t:
+        return True
+    return bool(ref_b64) and not t.strip()
+
+
+ORDER3_PROMPT = (
+    "Image 1 is the SCENE (450x280 px). Image 2 shows THREE reference silhouettes "
+    "labelled 1, 2, 3 from left to right. The references are drawn in 3D with edges/"
+    "shading; match by SHAPE ONLY, ignore colour, tilt and rotation. In Image 1 find "
+    "the shape matching reference 1, then the shape matching reference 2, then the "
+    "shape matching reference 3. Return the CENTER pixel of each matching shape in "
+    "Image 1's 450x280 coordinate space, IN THAT ORDER. Each point must land on a "
+    "distinct shape. Reply ONLY JSON: {\"pts\":[[x1,y1],[x2,y2],[x3,y3]]}"
+)
+
+
+def _parse3(text):
+    t = text or ""
+    pts = None
+    m = re.search(r'\{[^{}]*"pts"[^{}]*\}', t, re.S)
+    if m:
+        try:
+            pts = json.loads(m.group(0))["pts"]
+        except Exception:
+            pass
+    if not pts:
+        m = re.findall(r"\[\s*\[\s*-?\d+\s*,\s*-?\d+\s*\]\s*"
+                       r"(?:,\s*\[\s*-?\d+\s*,\s*-?\d+\s*\]\s*){2}\]", t, re.S)
+        if m:
+            try:
+                pts = json.loads(m[-1])
+            except Exception:
+                pass
+    if not pts:
+        cand = []
+        for a, b in re.findall(r"\[\s*(-?\d{1,3})\s*,\s*(-?\d{1,3})\s*\]", t):
+            x, y = int(a), int(b)
+            if 0 <= x <= 449 and 0 <= y <= 279:
+                cand.append([x, y])
+        pts = cand[:3] if len(cand) >= 3 else None
+    if not pts or len(pts) != 3:
+        return None
+    out = [[max(0, min(449, int(round(p[0])))), max(0, min(279, int(round(p[1]))))]
+           for p in pts]
+    if len({tuple(p) for p in out}) < 3:
+        return None
+    return out
+
+
+def _dist(a, b):
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def _consensus3(results):
+    if len(results) < 2:
+        return None
+    final = []
+    for i in range(3):
+        ps = [r[i] for r in results]
+        best, bestcnt = None, 0
+        for a in ps:
+            grp = [b for b in ps if _dist(a, b) <= 30]
+            if len(grp) > bestcnt:
+                bestcnt, best = len(grp), grp
+        if bestcnt < 2 or not best:
+            return None
+        final.append([int(round(sum(p[0] for p in best) / len(best))),
+                      int(round(sum(p[1] for p in best) / len(best)))])
+    if len({tuple(p) for p in final}) < 3:
+        return None
+    return final
+
+
+def _ask_order3(model, imgs, key):
+    try:
+        return call(key, imgs, ORDER3_PROMPT, 500, model=model)
+    except Exception:
+        return ""
+
+
+def solve_order3(scene_b64, ref_b64, key):
+    imgs = [_data_uri(scene_b64), _data_uri(ref_b64)]
+    results = []
+    raws = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(MODELS))) as ex:
+        futs = {m: ex.submit(_ask_order3, m, imgs, key) for m in MODELS}
+        for m, f in futs.items():
+            try:
+                txt = f.result(timeout=115)
+            except Exception:
+                txt = ""
+            raws[m] = (txt or "")[-120:]
+            pts = _parse3(txt)
+            if pts:
+                results.append(pts)
+    final = _consensus3(results)
+    if not final and len(results) == 1:
+        final = results[0]
+    if not final:
+        return None
+    return {"ok": True, "points": final,
+            "answer": ";".join("%d,%d" % (x, y) for x, y in final),
+            "task": "order3", "method": "ai-bansos",
+            "votes": len(results), "reqs": len(MODELS), "raws": raws}
+
+
 def solve(scene_b64, ref_b64, prompt, key):
+    if _is_order3(prompt, ref_b64):
+        r = solve_order3(scene_b64, ref_b64, key)
+        return r
     task, eye_n = parse_task(prompt)
     mont = montage_b64(scene_b64)
     imgs = ["data:image/jpeg;base64," + mont]

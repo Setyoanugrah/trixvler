@@ -223,6 +223,8 @@ const server = http.createServer(async (req, res) => {
        prompt: j.prompt || '',
      };
      const timeout = Math.max(30000, Math.min(Number(j.timeout) || 180000, 300000));
+     const order3 = /in order|these 3|3 shapes/i.test(input.prompt || '')
+       || (!String(input.prompt || '').trim() && !!input.ref);
      // monster puzzle (/solve-puzzle only): try bansos AI (qwen) first, fall back to CV.
      if (url === '/solve-puzzle' && (process.env.MCAPTCHA_AI || '1') !== '0' &&
          (process.env.BANSOS_KEY || fs.existsSync('/tmp/mc/bansos.env') || fs.existsSync('/home/runner/bansos.env'))) {
@@ -236,11 +238,12 @@ const server = http.createServer(async (req, res) => {
            p.stdin.write(JSON.stringify({ image: input.image, ref: input.ref, prompt: input.prompt }));
            p.stdin.end();
          });
-         if (aiOut && aiOut.ok && Array.isArray(aiOut.points) && aiOut.points.length >= 2) {
+         if (aiOut && aiOut.ok && Array.isArray(aiOut.points) && aiOut.points.length >= (order3 ? 3 : 2)) {
            return send(res, 200, { ...aiOut, ms: Date.now() - t0 });
          }
        } catch (e) { /* fall through to CV */ }
      }
+     if (order3) return send(res, 422, { ok: false, error: 'order3-ai-failed', ms: Date.now() - t0 });
      const out = await visionWorker.request(input, timeout);
      return send(res, 200, { ...out, ms: Date.now() - t0 });
    } catch (e) {

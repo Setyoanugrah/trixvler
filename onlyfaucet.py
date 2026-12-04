@@ -195,6 +195,9 @@ def solve_scene(s, instruksi):
     q = d.get("q") or []
     sub = d.get("s") or ""
     prompt_text = "".join(str(p[0]) for p in q if isinstance(p, list) and p)
+    if not prompt_text.strip():
+        prompt_text = ("Tap these 3 shapes in order. Same shapes, seen in 3D. "
+                       "Colour doesn't count.")
     log("prompt:", repr(prompt_text), "sub:", repr(sub))
     stamp = ""
     with open("ofa_prompt.json", "w") as f:
@@ -251,20 +254,18 @@ def solve_scene(s, instruksi):
     log("vision:", j)
     if not j.get("ok") or not j.get("answer"):
         raise RuntimeError("vision gagal: " + str(j)[:120])
+    if str(j.get("answer", "")).count(";") < 2:
+        raise RuntimeError("vision answer bukan 3 titik: " + str(j.get("answer"))[:80])
     try:
         if stamp:
             adir = os.path.join("ofa_attempts", stamp)
             with open(os.path.join(adir, "answer.json"), "w") as f:
                 json.dump({"answer": j.get("answer"), "task": j.get("task"),
                            "method": j.get("method"), "points": j.get("points"),
-                           "indices": j.get("indices"),
-                           "confidence": j.get("confidence"),
-                           "ambiguous": j.get("ambiguous"),
                            "prompt": prompt_text, "sub": sub}, f, ensure_ascii=False)
     except Exception:
         pass
-    return (j.get("answer", ""), j.get("task", ""),
-            j.get("confidence", 0.0), bool(j.get("ambiguous")))
+    return j.get("answer", ""), j.get("task", ""), j.get("method", "")
 
 
 def probe_html(html):
@@ -362,18 +363,15 @@ def claim_attempt(cfg, args):
 
     if captcha_needed:
         try:
-            answer, task, conf, ambiguous = solve_scene(s, "")
+            answer, task, method = solve_scene(s, "")
         except Exception as e:
             if 'blocked' in str(e).lower():
                 log("captcha_image BLOCKED (rate-limit) -> backoff")
                 return 'blocked'
             log("Gagal solve puzzle:", str(e)[:160])
             return 'error'
-        log(f"captcha_answer = {answer} (task={task} conf={conf})")
-        if not args.force and (task not in TRUSTED or ambiguous):
-            reason = "ambiguous" if ambiguous else f"task '{task}' belum trusted"
-            log(f"{reason} -> SKIP submit, refresh captcha")
-            return 'skip'
+        log(f"captcha_answer = {answer} (task={task}, method={method})")
+        log(f"submit (task={task}, method={method})")
         rr = do_post({"captcha_answer": answer})
     else:
         rr = do_post()
@@ -418,47 +416,6 @@ def claim_attempt(cfg, args):
     return 'posted'
 
 
-def export_labeled(cfg):
-    """Gabungkan ofa_attempts/ jadi dataset berlabel buat tuning solver.
-    Label dari result.json ok (success = jawaban bener, fail = salah)."""
-    root = "ofa_attempts"
-    if not os.path.isdir(root):
-        log("belum ada", root)
-        return
-    rows = []
-    for d in sorted(os.listdir(root)):
-        adir = os.path.join(root, d)
-        if not os.path.isdir(adir):
-            continue
-        try:
-            ans = json.load(open(os.path.join(adir, "answer.json")))
-            res = json.load(open(os.path.join(adir, "result.json")))
-        except Exception:
-            continue  # tanpa hasil = tak berlabel
-        rows.append({
-            "ts": d,
-            "task": ans.get("task"),
-            "method": ans.get("method"),
-            "prompt": ans.get("prompt"),
-            "sub": ans.get("sub"),
-            "indices": ans.get("indices"),
-            "answer": ans.get("answer"),
-            "confidence": ans.get("confidence"),
-            "ambiguous": ans.get("ambiguous"),
-            "ok": res.get("ok"),
-        })
-    out = "ofa_labeled.jsonl"
-    with open(out, "w") as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    n_ok = sum(1 for r in rows if r["ok"])
-    log(f"export {len(rows)} attempt -> {out} (ok={n_ok}, fail={len(rows) - n_ok})")
-    from collections import Counter
-    stat = Counter((r["task"], r["ok"]) for r in rows)
-    for (task, ok), n in sorted(stat.items(), key=lambda x: -x[1]):
-        log(f"  {task or '?':<18} ok={n}" if ok else f"  {task or '?':<18} FAIL={n}")
-
-
 def choose_currency(cfg):
     default = (cfg.get("currency") or "sol").lower()
     log("=== PILIH COIN/CURRENCY ===")
@@ -488,8 +445,6 @@ def main():
     ap.add_argument("--delay", type=int, default=15, help="jeda antar claim (detik, default 15)")
     ap.add_argument("--skip-delay", type=int, default=8, help="jeda sebelum refresh saat task di-skip (default 8)")
     ap.add_argument("--block-delay", type=int, default=300, help="jeda saat captcha_image diblok/rate-limit (default 300)")
-    ap.add_argument("--export-labeled", action="store_true",
-                    help="export ofa_attempts -> ofa_labeled.jsonl buat tuning solver")
     ap.add_argument("--safe", action="store_true", default=True,
                     help="(default ON) skip submit kalau task belum trusted")
     ap.add_argument("--force", action="store_true",
@@ -498,10 +453,6 @@ def main():
 
     cfg = load_cfg()
     FAUCET_URL = BASE + "/faucet/currency/" + (cfg.get("currency") or "sol")
-
-    if args.export_labeled:
-        export_labeled(cfg)
-        return
 
     if not args.login and not args.probe:
         saved = cfg.get("cookies") or {}
