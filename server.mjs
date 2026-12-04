@@ -223,9 +223,9 @@ const server = http.createServer(async (req, res) => {
        prompt: j.prompt || '',
      };
      const timeout = Math.max(30000, Math.min(Number(j.timeout) || 180000, 300000));
-     // monster puzzle (/solve-puzzle only): try crowllm AI first, fall back to CV.
+     // monster puzzle (/solve-puzzle only): try bansos AI (qwen) first, fall back to CV.
      if (url === '/solve-puzzle' && (process.env.MCAPTCHA_AI || '1') !== '0' &&
-         (process.env.CROWLLM_KEY || fs.existsSync('/tmp/mc/crowllm.env') || fs.existsSync('/home/runner/crowllm.env'))) {
+         (process.env.BANSOS_KEY || fs.existsSync('/tmp/mc/bansos.env') || fs.existsSync('/home/runner/bansos.env'))) {
        try {
          const { execFile } = await import('node:child_process');
          const aiOut = await new Promise((resolve, reject) => {

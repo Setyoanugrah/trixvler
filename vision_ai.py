@@ -1,11 +1,11 @@
 import sys, json, base64, subprocess, tempfile, os, re, io, time
 from collections import Counter
 
-URL = os.environ.get("CROWLLM_URL", "https://crowllm.com/v1/chat/completions")
+URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
 
 
 def _envfile(name):
-    for p in ("/tmp/mc/crowllm.env", "/home/runner/crowllm.env", os.path.expanduser("~/.crowllm.env")):
+    for p in ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env")):
         try:
             for ln in open(p):
                 ln = ln.strip()
@@ -16,7 +16,9 @@ def _envfile(name):
     return ""
 
 
-MODEL = _envfile("CROWLLM_MODEL") or os.environ.get("CROWLLM_MODEL") or "nemotron-3.5-super-vl-120b-a12b:free"
+MODEL = (_envfile("BANSOS_MODEL") or os.environ.get("BANSOS_MODEL")
+         or (os.environ.get("BANSOS_MODELS", "").split(",")[0].strip())
+         or "qwen4-max")
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 W, H = 450, 280
@@ -24,14 +26,14 @@ CENTERS = [(int((c + 0.5) * W / 4), int((r + 0.5) * H / 2)) for r in range(2) fo
 
 
 def load_key():
-    k = (os.environ.get("CROWLLM_KEY") or "").strip()
+    k = (os.environ.get("BANSOS_KEY") or "").strip()
     if k:
         return k
-    for p in ("/tmp/mc/crowllm.env", "/home/runner/crowllm.env", os.path.expanduser("~/.crowllm.env")):
+    for p in ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env")):
         try:
             for ln in open(p):
                 ln = ln.strip()
-                if ln.startswith("CROWLLM_KEY="):
+                if ln.startswith("BANSOS_KEY="):
                     return ln.split("=", 1)[1].strip()
         except Exception:
             pass
@@ -184,7 +186,7 @@ def finish(cells, task):
     pts = cells_to_pts(cells)
     return {"ok": True, "cells": cells, "points": pts,
             "answer": ";".join("%d,%d" % (x, y) for x, y in pts),
-            "task": task, "method": "ai-crowllm", "raw": ""}
+            "task": task, "method": "ai-bansos", "raw": ""}
 
 
 def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
@@ -284,11 +286,11 @@ if __name__ == "__main__":
     try:
         key = load_key()
         if not key:
-            raise RuntimeError("missing-crowllm-key")
+            raise RuntimeError("missing-bansos-key")
         r = solve(d.get("image", ""), d.get("ref", ""), d.get("prompt", ""), key)
         if not r:
             raise RuntimeError("no-2-cells")
         print(json.dumps(r))
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)[:200], "points": [], "answer": "",
-                          "task": task, "method": "ai-crowllm"}))
+                          "task": task, "method": "ai-bansos"}))
