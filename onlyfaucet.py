@@ -408,10 +408,21 @@ def claim_attempt(cfg, args):
         if after is not None:
             break
         time.sleep(2)
-    ok = (before is not None and after is not None and after > before)
-    if not ok and 'please wait' in rr.text.lower():
+    body = rr.text or ""
+    sent = bool(re.search(r'has been sent to your FaucetPay account', body, re.I))
+    failed = bool(re.search(r'Verification failed', body, re.I))
+    if sent:
         ok = True
-    log("HASIL:", f"claims {before}->{after}", "CLAIM OK" if ok else "(gagal / belum pasti)")
+    elif failed:
+        ok = False
+    else:
+        ok = bool(before is not None and after is not None and after > before)
+        if not ok and 'please wait' in body.lower():
+            ok = True
+    log("HASIL:", f"claims {before}->{after}",
+        "CLAIM OK (toast: sent)" if sent else
+        ("GAGAL (toast: Verification failed)" if failed else
+         ("CLAIM OK" if ok else "(gagal / belum pasti)")))
     try:
         dirs = sorted([d for d in os.listdir("ofa_attempts")
                        if os.path.isdir(os.path.join("ofa_attempts", d))], reverse=True)
