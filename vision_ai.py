@@ -611,7 +611,10 @@ def solve_order3_vlm(scene_b64, ref_b64, key):
                     votes.setdefault(k, []).append(v)
         if not votes:
             return None
-        GATE_MARGIN = 0.025
+        try:
+            GATE_MARGIN = float(os.environ.get("ORDER3_GATE_MARGIN", "0.010"))
+        except ValueError:
+            GATE_MARGIN = 0.010
         picks = []
         gate = []
         confident = True
