@@ -660,32 +660,11 @@ def solve_order3(scene_b64, ref_b64, key):
     r = solve_order3_vlm(scene_b64, ref_b64, key)
     if r:
         return r
-    cv = solve_order3_cv(scene_b64, ref_b64)
-    if cv:
-        return cv
-    imgs = [_data_uri(scene_b64), _data_uri(ref_b64)]
-    results = []
-    raws = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(MODELS))) as ex:
-        futs = {m: ex.submit(_ask_order3, m, imgs, key) for m in MODELS}
-        for m, f in futs.items():
-            try:
-                txt = f.result(timeout=115)
-            except Exception:
-                txt = ""
-            raws[m] = (txt or "")[-120:]
-            pts = _parse3(txt)
-            if pts:
-                results.append(pts)
-    final = _consensus3(results)
-    if not final and len(results) == 1:
-        final = results[0]
-    if not final:
-        return None
-    return {"ok": True, "points": final,
-            "answer": ";".join("%d,%d" % (x, y) for x, y in final),
-            "task": "order3", "method": "ai-bansos",
-            "votes": len(results), "reqs": len(MODELS), "raws": raws}
+    # VLM tidak bisa (mis. semua model kosong / rate-limit). JANGAN fallback ke
+    # cv-rot / guessing: itu sumber gagal + Captcha Penalty. Kembalikan sinyal
+    # low-confidence supaya klien SKIP tanpa submit.
+    return {"ok": True, "submit": False, "points": [], "answer": "",
+            "task": "order3", "method": "cv-vlm", "reason": "no-vlm-votes"}
 
 
 def solve(scene_b64, ref_b64, prompt, key):
