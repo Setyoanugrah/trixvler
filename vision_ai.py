@@ -667,7 +667,104 @@ def solve_order3(scene_b64, ref_b64, key):
             "task": "order3", "method": "cv-vlm", "reason": "no-vlm-votes"}
 
 
+def _grid_numbered_uri(img_b64, rows, cols):
+    import numpy as np
+    import cv2
+    if img_b64.startswith("data:"):
+        img_b64 = img_b64.split(",", 1)[1]
+    raw = base64.b64decode(img_b64)
+    im = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if im is None:
+        raise RuntimeError("bad-image")
+    H0, W0 = im.shape[:2]
+    scale = max(2, int(round(660.0 / max(1, W0))))
+    im = cv2.resize(im, (W0 * scale, H0 * scale), interpolation=cv2.INTER_CUBIC)
+    H, W = im.shape[:2]
+    cw, ch = W / cols, H / rows
+    fs = max(0.5, min(cw, ch) / 125.0)
+    thick = max(1, int(round(scale * 0.9)))
+    for i in range(rows * cols):
+        r, c = divmod(i, cols)
+        x = int(c * cw + 3)
+        y = int(r * ch + fs * 30 + 3)
+        txt = str(i + 1)
+        (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, fs, thick)
+        cv2.rectangle(im, (x - 2, y - th - 5), (x + tw + 6, y + 5), (0, 0, 0), -1)
+        cv2.putText(im, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 235, 255), thick, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", im)
+    uri = "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode()
+    return uri, (W0, H0)
+
+
+def _parse_cellsN(text, n):
+    text = text or ""
+    ms = re.findall(r'"cells"\s*:\s*\[([^\]]*)\]', text)
+    if ms:
+        raw = re.findall(r"\d+", ms[-1])
+    else:
+        raw = re.findall(r"\b([1-9])\b", text)
+    out = []
+    for x in raw:
+        v = int(x)
+        if 1 <= v <= n and v not in out:
+            out.append(v)
+    return out
+
+
+def solve_grid(img_b64, label, rows, cols, key):
+    rows = int(rows or 3)
+    cols = int(cols or 3)
+    n = rows * cols
+    try:
+        uri, (W0, H0) = _grid_numbered_uri(img_b64, rows, cols)
+    except Exception as e:
+        return {"ok": False, "task": "grid", "error": "grid-image: " + str(e)[:120],
+                "points": [], "cells": []}
+    prompt = ("This image is a %dx%d grid. Cells are numbered 1..%d row-major "
+              "(numbers drawn in yellow). TASK: %s. Check EVERY cell and decide if it "
+              'matches the task. Reply ONLY compact JSON {"cells":[matching cell numbers]}.'
+              % (rows, cols, n, label or "tap the matching ones"))
+    votes = {}
+    raws = {}
+    answered = 0
+    for m in MODELS:
+        try:
+            txt = call(key, [uri], prompt, 120, model=m)
+        except Exception:
+            continue
+        cs = _parse_cellsN(txt, n)
+        answered += 1
+        raws[m] = cs
+        for c in cs:
+            votes[c] = votes.get(c, 0) + 1
+    if answered == 0:
+        return {"ok": False, "task": "grid", "error": "no-model-response",
+                "points": [], "cells": [], "votes": raws}
+    need = 2 if answered >= 2 else 1
+    cells = sorted(c for c, v in votes.items() if v >= need)
+    if not cells:
+        return {"ok": False, "task": "grid", "error": "no-consensus",
+                "points": [], "cells": [], "votes": raws}
+    cw, ch = W0 / cols, H0 / rows
+    pts = []
+    for c in cells:
+        r, cc = divmod(c - 1, cols)
+        pts.append([int((cc + 0.5) * cw), int((r + 0.5) * ch)])
+    while len(pts) < 2:
+        pts.append(list(pts[0]))
+    return {"ok": True, "task": "grid", "cells": cells, "points": pts,
+            "answer": ";".join("%d,%d" % (x, y) for x, y in pts),
+            "rows": rows, "cols": cols, "votes": raws, "method": "ai-bansos"}
+
+
 def solve(scene_b64, ref_b64, prompt, key):
+    if (prompt or "").lstrip().upper().startswith("GRIDCAP"):
+        m = re.search(r"rows\s*=\s*(\d+)", prompt, re.I)
+        rows = int(m.group(1)) if m else 3
+        m = re.search(r"cols\s*=\s*(\d+)", prompt, re.I)
+        cols = int(m.group(1)) if m else 3
+        label = prompt.split("::", 1)[1].strip() if "::" in prompt else prompt
+        return solve_grid(scene_b64, label, rows, cols, key)
     if _is_order3(prompt, ref_b64):
         r = solve_order3(scene_b64, ref_b64, key)
         return r

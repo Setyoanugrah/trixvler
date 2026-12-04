@@ -322,6 +322,43 @@ const server = http.createServer(async (req, res) => {
    }
   }
 
+  if (req.method === 'POST' && url === '/solve-grid') {
+   if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
+   const t0 = Date.now();
+   try {
+     const body = await readBody(req);
+     const j = JSON.parse(body.toString('utf8'));
+     const img = (j.image || '').replace(/^data:image\/\w+;base64,/, '');
+     if (!img) return send(res, 400, { ok: false, error: 'missing-image' });
+     const rows = Math.max(1, Math.min(Number(j.rows) || 3, 8));
+     const cols = Math.max(1, Math.min(Number(j.cols) || 3, 8));
+     const label = String(j.label || j.prompt || '').trim() || 'tap the matching ones';
+     const { execFile } = await import('node:child_process');
+     const aiOut = await new Promise((resolve, reject) => {
+       const p = execFile('python3', [path.join(__dir, 'vision_ai.py')],
+         { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+           if (err) return reject(new Error((stderr || err.message || '').slice(0, 200)));
+           try { resolve(JSON.parse(stdout)); } catch { reject(new Error('bad-output: ' + stdout.slice(0, 120))); }
+         });
+       p.stdin.write(JSON.stringify({
+         image: img, ref: '', task: 'grid', rows, cols,
+         prompt: 'GRIDCAP rows=' + rows + ' cols=' + cols + ' :: ' + label,
+       }));
+       p.stdin.end();
+     });
+     if (aiOut && aiOut.ok && Array.isArray(aiOut.cells)) {
+       return send(res, 200, { ok: true, task: 'grid', cells: aiOut.cells,
+         rows: aiOut.rows || rows, cols: aiOut.cols || cols,
+         votes: aiOut.votes || {}, ms: Date.now() - t0 });
+     }
+     return send(res, 200, { ok: false, task: 'grid', cells: [],
+       error: (aiOut && aiOut.error) || 'no-consensus',
+       votes: (aiOut && aiOut.votes) || {}, ms: Date.now() - t0 });
+   } catch (e) {
+     return send(res, 502, { ok: false, error: e.message, ms: Date.now() - t0 });
+   }
+  }
+
   if (req.method !== 'POST' || url !== '/solve') return send(res, 404, { error: 'not-found' });
 
   if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
