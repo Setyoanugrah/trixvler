@@ -1,6 +1,6 @@
 import sys, json, base64, subprocess, tempfile, os, re, io, time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
 
@@ -117,6 +117,56 @@ def montage_b64(scene_b64, scale=2.6):
     return base64.b64encode(b.getvalue()).decode()
 
 
+def cv_cell_sizes(scene_b64):
+    # biggest/smallest: the monster's drawn size ~= its saturated+outline pixel
+    # area inside each 4x2 cell. Validated against a previously-correct answer.
+    from PIL import Image, ImageChops
+    raw = base64.b64decode(scene_b64)
+    im = Image.open(io.BytesIO(raw)).convert("RGB")
+    Wc, Hc = im.size
+    cw, ch = Wc // 4, Hc // 2
+    sizes = []
+    for r in range(2):
+        for c in range(4):
+            cell = im.crop((c * cw, r * ch, (c + 1) * cw, (r + 1) * ch)).convert("HSV")
+            S = cell.getchannel(1)
+            V = cell.getchannel(2)
+            col = ImageChops.multiply(S.point(lambda x: 255 if x > 90 else 0),
+                                      V.point(lambda x: 255 if x > 90 else 0))
+            dark = V.point(lambda x: 255 if x < 80 else 0)
+            m = ImageChops.lighter(col, dark)
+            sizes.append(m.histogram()[255])
+    return sizes
+
+
+def task_hint(task, prompt):
+    t = (prompt or "").lower()
+    if task == "parts":
+        what = " and ".join([w for w in ("arms", "legs", "wings") if w in t]) or "parts"
+        return ("ARMS = limbs sticking out sideways from the body; LEGS = the limbs at the "
+                "bottom the monster stands on. Pick only the 2 monsters that have %s." % what)
+    if task in ("lying", "upside"):
+        return ("Judge the body orientation: lying = body horizontal / on its side; "
+                "upside down = standing on its head.")
+    if task == "stripes":
+        return "Only the stripe PATTERN drawn on the body counts; ignore background stripes."
+    if task == "no_wings":
+        return "Pick the 2 monsters WITHOUT wings (all the others have wings)."
+    if task == "no_legs":
+        return "Pick the 2 monsters WITHOUT legs."
+    if task == "no_arms":
+        return "Pick the 2 monsters WITHOUT arms."
+    if task == "same_wings":
+        return "Image 2 is the reference; pick the 2 monsters whose wings match the reference."
+    if task == "twins":
+        return "Pick the 2 identical monsters (same parts)."
+    if task == "missing":
+        return "Pick the 2 monsters missing a part the others have."
+    if task == "extra":
+        return "Pick the 2 monsters that have an extra part."
+    return ""
+
+
 def ref_uri(ref_b64):
     if not ref_b64:
         return None
@@ -215,22 +265,47 @@ def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
     return None, last
 
 
-def _direct(imgs, base, prompt, key, tries=3):
-    p = base + ('Choose EXACTLY 2 cell numbers that satisfy the task. '
-                'No explanation. Reply ONLY: {"cells":[a,b]}')
-    last = ""
+def _ask_models(imgs, prompt, key, mt=500, tries=2):
+    # query every ensemble model in parallel, keep the distinct "cells" answers.
+    raws = {}
     for i in range(tries):
-        if i:
-            time.sleep(0.6)
-        try:
-            txt = call(key, imgs, p, 1400)
-        except Exception:
-            continue
-        last = txt
-        cs = p_cells(txt)
-        if cs and len(set(cs)) >= 2:
-            return cs, txt
-    return [], last
+        remaining = [m for m in MODELS if m not in raws]
+        if not remaining:
+            break
+        with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
+            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            for f in as_completed(futs):
+                m = futs[f]
+                try:
+                    txt = f.result()
+                except Exception:
+                    continue
+                cs = p_cells(txt)
+                if cs and len(set(cs)) >= 2:
+                    raws[m] = sorted(set(cs))[:2]
+        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+            break
+        if i < tries - 1:
+            time.sleep(0.4)
+    return raws
+
+
+def _direct(imgs, base, prompt, key, hint="", tries=2):
+    p = base + (hint + " " if hint else "") + (
+        'Choose EXACTLY 2 cell numbers that satisfy the task. '
+        'No explanation. Reply ONLY: {"cells":[a,b]}')
+    raws = _ask_models(imgs, p, key, 500, tries)
+    if not raws:
+        return [], ""
+    votes = Counter()
+    for cs in raws.values():
+        for c in cs:
+            votes[c] += 1
+    need = 2 if len(raws) >= 2 else 1
+    cells = sorted(c for c, v in votes.items() if v >= need)
+    if len(cells) < 2:
+        cells = [c for c, _ in votes.most_common(2)]
+    return sorted(cells)[:2], json.dumps(raws)
 
 
 def _data_uri(b64, default="jpeg"):
@@ -777,6 +852,33 @@ def solve(scene_b64, ref_b64, prompt, key):
     base = ("Image 1 is a montage of 8 monster cells; each cell has a big yellow number 0-7 at its top-left "
             "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: " + (prompt or "") + "\n")
 
+    if task in ("biggest_smallest", "biggest", "smallest"):
+        try:
+            sz = cv_cell_sizes(scene_b64)
+        except Exception:
+            sz = None
+        if sz and len(sz) == 8 and max(sz) > 0:
+            if task == "biggest_smallest":
+                big = max(range(8), key=lambda i: sz[i])
+                small = min(range(8), key=lambda i: sz[i])
+                if big != small:
+                    r = finish([big, small], task)
+                    if r:
+                        r["raw"] = "cvsizes=%s" % sz
+                        return r
+            elif task == "biggest":
+                order = sorted(range(8), key=lambda i: -sz[i])
+                r = finish(order[:2], task)
+                if r:
+                    r["raw"] = "cvsizes=%s" % sz
+                    return r
+            else:
+                order = sorted(range(8), key=lambda i: sz[i])
+                r = finish(order[:2], task)
+                if r:
+                    r["raw"] = "cvsizes=%s" % sz
+                    return r
+
     if task == "eyes" and eye_n is not None:
         p = base + ('Count white eyeballs in each cell. Reply ONLY {"counts":[c0,c1,c2,c3,c4,c5,c6,c7]} (integers).')
         counts, txt = _q(imgs, p, key, "counts")
@@ -787,7 +889,7 @@ def solve(scene_b64, ref_b64, prompt, key):
             if r:
                 r["raw"] = "counts=%s" % counts
                 return r
-        cells, txt = _direct(imgs, base, prompt, key)
+        cells, txt = _direct(imgs, base, prompt, key, hint=task_hint(task, prompt))
         r = finish(cells, task)
         if r:
             r["raw"] = (txt or "")[-300:]
@@ -808,13 +910,13 @@ def solve(scene_b64, ref_b64, prompt, key):
                     if r:
                         r["raw"] = "shape=%s" % shapes
                         return r
-        cells, txt = _direct(imgs, base, prompt, key)
+        cells, txt = _direct(imgs, base, prompt, key, hint=task_hint(task, prompt))
         r = finish(cells, task)
         if r:
             r["raw"] = (txt or "")[-300:]
             return r
 
-    cells, txt = _direct(imgs, base, prompt, key)
+    cells, txt = _direct(imgs, base, prompt, key, hint=task_hint(task, prompt))
     r = finish(cells, task)
     if r:
         r["raw"] = (txt or "")[-300:]
