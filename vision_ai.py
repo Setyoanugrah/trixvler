@@ -290,6 +290,95 @@ def _ask_models(imgs, prompt, key, mt=500, tries=2):
     return raws
 
 
+def _ask_all_text(imgs, prompt, key, mt=500, tries=2):
+    # ensemble query, return raw model->text for custom parsing.
+    raws = {}
+    for i in range(tries):
+        remaining = [m for m in MODELS if m not in raws]
+        if not remaining:
+            break
+        with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
+            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            for f in as_completed(futs):
+                m = futs[f]
+                try:
+                    txt = f.result()
+                except Exception:
+                    continue
+                if (txt or "").strip():
+                    raws[m] = txt
+        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+            break
+        if i < tries - 1:
+            time.sleep(0.4)
+    return raws
+
+
+def _parse_bigsmall(txt):
+    b = re.search(r'"biggest"\s*:\s*(\d)', txt or "")
+    s = re.search(r'"smallest"\s*:\s*(\d)', txt or "")
+    if b and s:
+        bi, si = int(b.group(1)), int(s.group(1))
+        if 0 <= bi <= 7 and 0 <= si <= 7 and bi != si:
+            return bi, si
+    return None
+
+
+def _combine_bigsmall(cv_big, cv_small, votes):
+    # CV is the base; a clear vision majority (>=2 models) may correct a cell.
+    if len(votes) < 2:
+        return cv_big, cv_small
+
+    def decide(cv, idx):
+        c = Counter(v[idx] for v in votes)
+        cell, n = c.most_common(1)[0]
+        return cell if (n >= 2 and cell != cv) else cv
+
+    big = decide(cv_big, 0)
+    small = decide(cv_small, 1)
+    if big == small:
+        return cv_big, cv_small
+    return big, small
+
+
+def _q_vote(imgs, prompt, key, keyname, kind="int", mt=1400, tries=2):
+    # per-cell vote across the ensemble: int -> median, str -> majority.
+    raws = {}
+    for i in range(tries):
+        remaining = [m for m in MODELS if m not in raws]
+        if not remaining:
+            break
+        with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
+            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            for f in as_completed(futs):
+                m = futs[f]
+                try:
+                    txt = f.result()
+                except Exception:
+                    continue
+                val = p_list8(txt, keyname)
+                if val is not None:
+                    raws[m] = val
+        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+            break
+        if i < tries - 1:
+            time.sleep(0.4)
+    if not raws:
+        return None, {}
+    cols = list(raws.values())
+    out = []
+    for i in range(8):
+        vals = [c[i] for c in cols if i < len(c)]
+        if kind == "int" and vals and all(isinstance(x, int) for x in vals):
+            vs = sorted(vals)
+            out.append(vs[len(vs) // 2])
+        elif kind == "str" and vals and all(isinstance(x, str) for x in vals):
+            out.append(Counter(x.lower() for x in vals).most_common(1)[0][0])
+        else:
+            out.append(vals[0] if vals else None)
+    return out, raws
+
+
 def _direct(imgs, base, prompt, key, hint="", tries=2):
     p = base + (hint + " " if hint else "") + (
         'Choose EXACTLY 2 cell numbers that satisfy the task. '
@@ -861,10 +950,22 @@ def solve(scene_b64, ref_b64, prompt, key):
             if task == "biggest_smallest":
                 big = max(range(8), key=lambda i: sz[i])
                 small = min(range(8), key=lambda i: sz[i])
+                votes = []
+                try:
+                    p = base + ('Find the cell with the BIGGEST monster and the cell with the '
+                                'SMALLEST monster. Reply ONLY {"biggest":<cell>,"smallest":<cell>}.')
+                    for txt in _ask_all_text(imgs, p, key, 300).values():
+                        v = _parse_bigsmall(txt)
+                        if v:
+                            votes.append(v)
+                except Exception:
+                    pass
+                if votes:
+                    big, small = _combine_bigsmall(big, small, votes)
                 if big != small:
                     r = finish([big, small], task)
                     if r:
-                        r["raw"] = "cvsizes=%s" % sz
+                        r["raw"] = "cvsizes=%s vision=%s" % (sz, votes)
                         return r
             elif task == "biggest":
                 order = sorted(range(8), key=lambda i: -sz[i])
@@ -881,7 +982,7 @@ def solve(scene_b64, ref_b64, prompt, key):
 
     if task == "eyes" and eye_n is not None:
         p = base + ('Count white eyeballs in each cell. Reply ONLY {"counts":[c0,c1,c2,c3,c4,c5,c6,c7]} (integers).')
-        counts, txt = _q(imgs, p, key, "counts")
+        counts, raws = _q_vote(imgs, p, key, "counts", "int")
         if counts and all(isinstance(x, int) for x in counts):
             exact = [i for i, c in enumerate(counts) if c == eye_n]
             cells = exact if len(exact) >= 2 else sorted(range(8), key=lambda i: (abs(counts[i] - eye_n), i))
@@ -898,7 +999,7 @@ def solve(scene_b64, ref_b64, prompt, key):
     if task == "different_body":
         p = base + ("Most monsters share ONE body shape; exactly 2 differ. For each cell write 'round' if the body "
                     "is roughly as wide as tall else 'oval'. Reply ONLY {\"shape\":[8 values]}.")
-        shapes, txt = _q(imgs, p, key, "shape")
+        shapes, raws = _q_vote(imgs, p, key, "shape", "str")
         if shapes and all(isinstance(s, str) for s in shapes):
             shapes = [s.lower() for s in shapes]
             cnt = Counter(shapes)
