@@ -27,6 +27,8 @@ MODELS = []
 for _m in [MODEL] + [x.strip() for x in _ENSEMBLE.split(",") if x.strip()]:
     if _m and _m not in MODELS:
         MODELS.append(_m)
+ENS_TMO = float(os.environ.get("BANSOS_ENSEMBLE_TIMEOUT", "15"))
+ENS_BUDGET = float(os.environ.get("BANSOS_ENSEMBLE_BUDGET", "20"))
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
 W, H = 450, 280
@@ -240,9 +242,14 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
     order = [key] + [k for k in keys() if k != key]
     errs = []
     last = ""
+    t0 = time.time()
     for i, k in enumerate(order):
+        left = timeout - (time.time() - t0)
+        if i > 0 and left <= 2:
+            break
+        budget = timeout if i == 0 else max(2.0, left)
         try:
-            txt = _call_once(k, body, timeout)
+            txt = _call_once(k, body, budget)
         except Exception as e:
             errs.append(str(e)[:120])
             if i < len(order) - 1:
@@ -327,12 +334,17 @@ def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
 def _ask_models(imgs, prompt, key, mt=500, tries=2):
     # query every ensemble model in parallel, keep the distinct "cells" answers.
     raws = {}
+    t0 = time.time()
     for i in range(tries):
         remaining = [m for m in MODELS if m not in raws]
         if not remaining:
             break
+        left = ENS_BUDGET - (time.time() - t0)
+        if left <= 2:
+            break
+        tout = max(3.0, min(ENS_TMO, left))
         with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
-            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            futs = {ex.submit(call, key, imgs, prompt, mt, m, tout): m for m in remaining}
             for f in as_completed(futs):
                 m = futs[f]
                 try:
@@ -352,12 +364,17 @@ def _ask_models(imgs, prompt, key, mt=500, tries=2):
 def _ask_all_text(imgs, prompt, key, mt=500, tries=2):
     # ensemble query, return raw model->text for custom parsing.
     raws = {}
+    t0 = time.time()
     for i in range(tries):
         remaining = [m for m in MODELS if m not in raws]
         if not remaining:
             break
+        left = ENS_BUDGET - (time.time() - t0)
+        if left <= 2:
+            break
+        tout = max(3.0, min(ENS_TMO, left))
         with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
-            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            futs = {ex.submit(call, key, imgs, prompt, mt, m, tout): m for m in remaining}
             for f in as_completed(futs):
                 m = futs[f]
                 try:
@@ -403,12 +420,17 @@ def _combine_bigsmall(cv_big, cv_small, votes):
 def _q_vote(imgs, prompt, key, keyname, kind="int", mt=1400, tries=2):
     # per-cell vote across the ensemble: int -> median, str -> majority.
     raws = {}
+    t0 = time.time()
     for i in range(tries):
         remaining = [m for m in MODELS if m not in raws]
         if not remaining:
             break
+        left = ENS_BUDGET - (time.time() - t0)
+        if left <= 2:
+            break
+        tout = max(3.0, min(ENS_TMO, left))
         with ThreadPoolExecutor(max_workers=len(remaining)) as ex:
-            futs = {ex.submit(call, key, imgs, prompt, mt, m): m for m in remaining}
+            futs = {ex.submit(call, key, imgs, prompt, mt, m, tout): m for m in remaining}
             for f in as_completed(futs):
                 m = futs[f]
                 try:

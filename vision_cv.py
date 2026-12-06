@@ -502,10 +502,8 @@ def solve(img, ref, prompt):
         return {'ok': False, 'task': task, 'error': 'no-image'}
     height, width = img.shape[:2]
     if (width, height) != (W, H):
-        return {
-            'ok': False, 'task': task, 'error': 'bad-image-size',
-            'expected': [W, H], 'actual': [width, height],
-        }
+        img = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+        height, width = H, W
     if task == 'unknown':
         return {'ok': False, 'task': task, 'error': 'unknown-task'}
 
