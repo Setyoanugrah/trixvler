@@ -92,6 +92,7 @@ jobs:
           AI_PROVIDER: ${{ vars.AI_PROVIDER }}
           HCN_KEY: ${{ secrets.HCN_KEY }}
           BANSOS_KEY: ${{ secrets.BANSOS_KEY }}
+          BANSOS_KEY_BACKUP: ${{ secrets.BANSOS_KEY_BACKUP }}
           BANSOS_MODEL: ${{ vars.BANSOS_MODEL }}
           MCAPTCHA_AI: ${{ vars.MCAPTCHA_AI }}
           CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}

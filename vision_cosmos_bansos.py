@@ -17,7 +17,30 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
-KEY = os.environ.get("BANSOS_KEY", "")
+
+
+def _collect_keys(name):
+    vals = []
+    v = (os.environ.get(name) or "").strip()
+    if v:
+        vals.extend(x.strip() for x in v.split(",") if x.strip())
+    for p in ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env")):
+        try:
+            for ln in open(p):
+                ln = ln.strip()
+                if ln.startswith(name + "="):
+                    vals.extend(x.strip() for x in ln.split("=", 1)[1].split(",") if x.strip())
+        except Exception:
+            pass
+    return vals
+
+
+KEYS = []
+for _src in ("BANSOS_KEY", "BANSOS_KEY_BACKUP", "BANSOS_KEYS"):
+    for _k in _collect_keys(_src):
+        if _k and _k not in KEYS:
+            KEYS.append(_k)
+KEY = KEYS[0] if KEYS else os.environ.get("BANSOS_KEY", "")
 MODELS = [m.strip() for m in os.environ.get(
     "BANSOS_MODELS", "qwen4-max,kimi-k3.1-pro,claude-fable-5.2").split(",") if m.strip()]
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
@@ -78,16 +101,25 @@ def ask(img, model):
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
-        out = subprocess.run(
-            ["curl", "-s", "--max-time", "50", URL,
-             "-H", "Authorization: Bearer " + KEY,
-             "-H", "Content-Type: application/json",
-             "-H", "User-Agent: " + UA, "--data-binary", "@" + pf],
-            capture_output=True, text=True).stdout
-        try:
-            return json.loads(out)["choices"][0]["message"].get("content") or ""
-        except Exception:
-            return out[:120]
+        use = KEYS or [KEY]
+        last = ""
+        for i, k in enumerate(use):
+            out = subprocess.run(
+                ["curl", "-s", "--max-time", "50", URL,
+                 "-H", "Authorization: Bearer " + k,
+                 "-H", "Content-Type: application/json",
+                 "-H", "User-Agent: " + UA, "--data-binary", "@" + pf],
+                capture_output=True, text=True).stdout
+            last = out
+            try:
+                txt = json.loads(out)["choices"][0]["message"].get("content") or ""
+            except Exception:
+                txt = ""
+            if txt.strip():
+                return txt
+            if i < len(use) - 1:
+                time.sleep(0.4)
+        return (last or "")[:120]
     finally:
         try:
             os.unlink(pf)

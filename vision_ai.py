@@ -33,19 +33,47 @@ W, H = 450, 280
 CENTERS = [(int((c + 0.5) * W / 4), int((r + 0.5) * H / 2)) for r in range(2) for c in range(4)]
 
 
-def load_key():
-    k = (os.environ.get("BANSOS_KEY") or "").strip()
-    if k:
-        return k
-    for p in ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env")):
+_ENV_FILES = ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env"))
+
+
+def _collect_keys(name):
+    vals = []
+    v = (os.environ.get(name) or "").strip()
+    if v:
+        vals.extend(x.strip() for x in v.split(",") if x.strip())
+    for p in _ENV_FILES:
         try:
             for ln in open(p):
                 ln = ln.strip()
-                if ln.startswith("BANSOS_KEY="):
-                    return ln.split("=", 1)[1].strip()
+                if ln.startswith(name + "="):
+                    vals.extend(x.strip() for x in ln.split("=", 1)[1].split(",") if x.strip())
         except Exception:
             pass
-    return ""
+    return vals
+
+
+def load_keys():
+    keys = []
+    for src in ("BANSOS_KEY", "BANSOS_KEY_BACKUP", "BANSOS_KEYS"):
+        for k in _collect_keys(src):
+            if k and k not in keys:
+                keys.append(k)
+    return keys
+
+
+def load_key():
+    ks = load_keys()
+    return ks[0] if ks else ""
+
+
+_KEYS = None
+
+
+def keys():
+    global _KEYS
+    if _KEYS is None:
+        _KEYS = load_keys()
+    return _KEYS
 
 
 def parse_task(prompt):
@@ -174,12 +202,7 @@ def ref_uri(ref_b64):
     return "data:%s;base64,%s" % (mime, ref_b64)
 
 
-def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
-    content = [{"type": "text", "text": prompt}]
-    for b in images_b64:
-        content.append({"type": "image_url", "image_url": {"url": b}})
-    body = {"model": model or MODEL, "temperature": 0, "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": content}]}
+def _call_once(key, body, timeout):
     fd, tmp = tempfile.mkstemp(suffix=".json", prefix="crow-")
     try:
         with os.fdopen(fd, "w") as f:
@@ -197,10 +220,46 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
         j = json.loads(out)
     except Exception:
         raise RuntimeError("bad-json: " + (out or "")[:160])
+    if isinstance(j, dict) and j.get("error"):
+        raise RuntimeError("api-error: " + json.dumps(j["error"])[:160])
     c = j.get("choices", [{}])[0].get("message", {}).get("content", "")
     if isinstance(c, list):
         c = "".join(x.get("text", "") if isinstance(x, dict) else str(x) for x in c)
-    return str(c)
+    c = str(c)
+    if not c.strip():
+        raise RuntimeError("empty")
+    return c
+
+
+def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
+    content = [{"type": "text", "text": prompt}]
+    for b in images_b64:
+        content.append({"type": "image_url", "image_url": {"url": b}})
+    body = {"model": model or MODEL, "temperature": 0, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": content}]}
+    order = [key] + [k for k in keys() if k != key]
+    errs = []
+    last = ""
+    for i, k in enumerate(order):
+        try:
+            txt = _call_once(k, body, timeout)
+        except Exception as e:
+            errs.append(str(e)[:120])
+            if i < len(order) - 1:
+                time.sleep(0.3)
+            continue
+        low = txt.lower()
+        if ("429" in low or "queue" in low or "rate limit" in low or
+                "quota" in low or "insufficient" in low):
+            last = txt
+            errs.append("throttled")
+            if i < len(order) - 1:
+                time.sleep(0.4)
+            continue
+        return txt
+    if errs:
+        raise RuntimeError("bansos-failed: " + " | ".join(errs[-3:]))
+    return last
 
 
 def p_cells(text):
