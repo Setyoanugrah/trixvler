@@ -902,19 +902,12 @@ def solve_order3_vlm(scene_b64, ref_b64, key):
 
 
 GLOBAL_ORDER3_PROMPT = (
-    "Image 1 is a SCENE (450x280) with several 3D objects. Every object has a bright "
-    "yellow NUMBER (1..{N}) drawn at its centre. Image 2 shows THREE reference objects "
-    "in cells numbered 1, 2, 3 from left to right.\n"
-    "This is a 3D-STRUCTURE matching task, NOT a flat 2D outline/silhouette match. Each "
-    "reference and each scene object is the same kind of solid 3D body seen from a "
-    "different angle and colour. For each reference (1,2,3), find the scene object that "
-    "is the IDENTICAL 3D solid: same faces, same flat-vs-beveled/chamfered facets, same "
-    "convex tab or concave notch, same symmetry. It may be rotated and recoloured. Do "
-    "NOT match by colour or by the 2D projected outline; wrong objects are deliberately "
-    "drawn to resemble the outline. Inspect the solid structure carefully.\n"
-    "Reply ONLY compact JSON: {\"r1\":<scene number>,\"r2\":<scene number>,"
-    "\"r3\":<scene number>} giving, for reference 1 then 2 then 3, the number of its "
-    "matching scene object. All three answers must be different objects."
+    "Image 1: a scene of 3D objects, each with a yellow number 1..{N} at its centre. "
+    "Image 2: three reference objects in cells 1,2,3 (left to right).\n"
+    "Match each reference to the scene object that is the SAME 3D SOLID (faces, "
+    "bevels/chamfers, tabs/notches, symmetry) even if rotated and recoloured. Do NOT "
+    "match colour or 2D outline; look-alikes are drawn to fool the outline.\n"
+    "Reply ONLY JSON: {\"r1\":<scene#>,\"r2\":<scene#>,\"r3\":<scene#>}, all different."
 )
 
 
@@ -940,13 +933,13 @@ def _tap_point(sc, contour):
     return int(ml[0] + x0), int(ml[1] + y0)
 
 
-def _scene_numbered(sc, objs, scale=3):
+def _scene_numbered(sc, objs, scale=2):
     import numpy as np  # noqa: F401
     import cv2
     out = cv2.resize(sc, (sc.shape[1] * scale, sc.shape[0] * scale),
                      interpolation=cv2.INTER_CUBIC)
-    fs = 0.95 * scale
-    th = max(2, int(round(0.9 * scale)))
+    fs = 1.05 * scale
+    th = max(2, int(round(1.1 * scale)))
     pads = int(round(4 * scale))
     for i, (_, cx, cy, _a) in enumerate(objs):
         txt = str(i + 1)
@@ -957,10 +950,10 @@ def _scene_numbered(sc, objs, scale=3):
                       (0, 0, 0), -1)
         cv2.putText(out, txt, (x, y), cv2.FONT_HERSHEY_SIMPLEX, fs,
                     (0, 235, 255), th, cv2.LINE_AA)
-    ok, buf = cv2.imencode(".png", out)
+    ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         return None
-    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode()
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
 
 
 def _png_uri(img):
@@ -982,35 +975,22 @@ def _parse_global(txt, n):
     return out
 
 
-def _ask_global(imgs, prompt, key, mt=300):
-    """Ask the ensemble in parallel, but spread models across the key pool so they do
-    not all hammer the primary key at once (per-key throttling made claude come back
-    empty). 3D-structure reasoning takes ~60-70s, so the per-model budget is generous
-    (the faucet captcha TTL is 120s)."""
-    raws = {}
-    ks = keys() or [key]
-    order = [m for m in MODELS if m in ("qwen4-max", "claude-fable-5.2")]
-    order += [m for m in MODELS if m not in order]
+ORDER3_MODEL = os.environ.get("ORDER3_MODEL", "qwen4-max")
 
-    def _one(m, kstart):
-        try:
-            return m, call(kstart, imgs, prompt, mt, m, 78.0)
-        except Exception:
-            return m, ""
 
-    with ThreadPoolExecutor(max_workers=max(1, len(order))) as ex:
-        futs = [ex.submit(_one, m, ks[i % len(ks)]) for i, m in enumerate(order)]
-        for f in as_completed(futs):
-            m, txt = f.result()
-            if (txt or "").strip():
-                raws[m] = txt
-    return raws
+def _ask_qwen(imgs, prompt, key, mt=80):
+    """Single reliable model for 3D-structure matching. claude/kimi agreed on WRONG
+    answers during testing, so they are not trusted for order3."""
+    try:
+        return call(key, imgs, prompt, mt, ORDER3_MODEL, 95.0) or ""
+    except Exception:
+        return ""
 
 
 def solve_order3_global(scene_b64, ref_b64, key):
-    """Number EVERY detected scene object, let the 3 models map ref->scene number,
-    take the majority. No chamfer/silhouette pre-filter, so the right object can never
-    be excluded. Tap uses an interior point (centroid-if-inside else pole)."""
+    """Number every detected scene object, ask qwen which scene number matches each
+    reference, then submit qwen's pick (3 distinct valid numbers). No chamfer pre-filter
+    (so the right object can never be excluded); tap = interior point."""
     try:
         import cv2  # noqa: F401
         import numpy as np  # noqa: F401
@@ -1031,45 +1011,23 @@ def solve_order3_global(scene_b64, ref_b64, key):
         if not scene_uri or not ref_uri2:
             return None
         prompt = GLOBAL_ORDER3_PROMPT.replace("{N}", str(n))
-        raws = _ask_global([scene_uri, ref_uri2], prompt, key)
-        votes = {}
-        answered = 0
-        for m, txt in raws.items():
-            got = _parse_global(txt, n)
-            if len(got) == 3:
-                answered += 1
-                for k, v in got.items():
-                    votes.setdefault(k, []).append(v)
-        raws_short = {m: (t or "")[-60:] for m, t in raws.items()}
-        if answered == 0:
-            return {"ok": True, "submit": False, "answered": 0, "points": [],
-                    "answer": "", "task": "order3", "method": "global-vlm",
-                    "votes": votes, "raws": raws_short}
-        picks = []
-        gate = []
-        confident = True
-        for ri in range(3):
-            vs = votes.get("r%d" % (ri + 1), [])
-            if not vs:
-                return None
-            num, top = Counter(vs).most_common(1)[0]
-            ok = top >= 2
-            if not ok:
-                confident = False
-            gate.append({"ref": ri + 1, "pick": num, "votes": vs, "ok": ok})
-            picks.append(num)
-        if len(set(picks)) < 3:
-            confident = False
-        taps = []
-        for ri, num in enumerate(picks):
-            taps.append(_tap_point(sc, objs[num - 1][0]))
-        chosen = taps if len({tuple(p) for p in taps}) >= 3 \
-            else [(objs[num - 1][1], objs[num - 1][2]) for num in picks]
-        return {"ok": True, "submit": bool(confident), "answered": answered,
-                "points": [[int(x), int(y)] for x, y in chosen],
-                "answer": ";".join("%d,%d" % (x, y) for x, y in chosen),
-                "task": "order3", "method": "global-vlm",
-                "picks": picks, "votes": votes, "gate": gate, "raws": raws_short}
+        txt = _ask_qwen([scene_uri, ref_uri2], prompt, key)
+        got = _parse_global(txt, n)
+        raw = (txt or "")[-90:]
+        if len(got) != 3 or len(set(got.values())) < 3:
+            return {"ok": True, "submit": False,
+                    "answered": 1 if (txt or "").strip() else 0,
+                    "points": [], "answer": "", "task": "order3",
+                    "method": "global-qwen", "raws": {ORDER3_MODEL: raw}}
+        picks = [got["r1"], got["r2"], got["r3"]]
+        taps = [_tap_point(sc, objs[p - 1][0]) for p in picks]
+        if len({tuple(t) for t in taps}) < 3:
+            taps = [(objs[p - 1][1], objs[p - 1][2]) for p in picks]
+        return {"ok": True, "submit": True, "answered": 1,
+                "points": [[int(x), int(y)] for x, y in taps],
+                "answer": ";".join("%d,%d" % (x, y) for x, y in taps),
+                "task": "order3", "method": "global-qwen", "picks": picks,
+                "raws": {ORDER3_MODEL: raw}}
     except Exception:
         return None
 
