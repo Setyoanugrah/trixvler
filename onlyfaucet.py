@@ -267,7 +267,7 @@ def solve_scene(s, instruksi):
     rr = None
     for attempt in range(4):
         try:
-            rr = requests.post(trix_url, json=payload, headers=headers, timeout=90)
+            rr = requests.post(trix_url, json=payload, headers=headers, timeout=115)
         except requests.RequestException as e:
             if attempt == 3:
                 raise RuntimeError(f"trixvler connection gagal: {e}") from e

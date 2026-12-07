@@ -982,10 +982,11 @@ def _parse_global(txt, n):
     return out
 
 
-def _ask_global(imgs, prompt, key, mt=160):
+def _ask_global(imgs, prompt, key, mt=300):
     """Ask the ensemble in parallel, but spread models across the key pool so they do
     not all hammer the primary key at once (per-key throttling made claude come back
-    empty). Prefer the two models that actually answer today."""
+    empty). 3D-structure reasoning takes ~60-70s, so the per-model budget is generous
+    (the faucet captcha TTL is 120s)."""
     raws = {}
     ks = keys() or [key]
     order = [m for m in MODELS if m in ("qwen4-max", "claude-fable-5.2")]
@@ -993,7 +994,7 @@ def _ask_global(imgs, prompt, key, mt=160):
 
     def _one(m, kstart):
         try:
-            return m, call(kstart, imgs, prompt, mt, m, 22.0)
+            return m, call(kstart, imgs, prompt, mt, m, 78.0)
         except Exception:
             return m, ""
 
