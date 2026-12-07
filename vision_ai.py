@@ -815,6 +815,9 @@ def _parse_rows(txt):
 
 
 def solve_order3_vlm(scene_b64, ref_b64, key):
+    """Sheet of per-reference chamfer candidates -> ask qwen ONLY -> submit qwen's pick.
+    Chamfer pre-filtering removes look-alike distractors, which is what keeps qwen
+    accurate here (the global numbered scene made it drift to wrong objects)."""
     try:
         import cv2  # noqa: F401
         import numpy as np  # noqa: F401
@@ -842,61 +845,30 @@ def solve_order3_vlm(scene_b64, ref_b64, key):
         if not png:
             return None
         uri = "data:image/png;base64," + png
-        votes = {}
-        raws = {}
-
-        def _ask(m):
-            try:
-                return m, call(key, [uri], prompt, 200, model=m, timeout=55)
-            except Exception:
-                return m, ""
-
-        with ThreadPoolExecutor(max_workers=max(1, len(MODELS))) as ex:
-            futs = [ex.submit(_ask, m) for m in MODELS]
-            for f in futs:
-                try:
-                    m, txt = f.result(timeout=65)
-                except Exception:
-                    continue
-                raws[m] = (txt or "")[-60:]
-                for k, v in _parse_rows(txt).items():
-                    votes.setdefault(k, []).append(v)
-        if not votes:
-            return None
-        try:
-            GATE_MARGIN = float(os.environ.get("ORDER3_GATE_MARGIN", "0.010"))
-        except ValueError:
-            GATE_MARGIN = 0.010
+        txt = _ask_qwen([uri], prompt, key, mt=200)
+        rows = _parse_rows(txt)
+        raw = (txt or "")[-90:]
         picks = []
         gate = []
-        confident = True
         for ri in range(3):
-            vs = votes.get("r%d" % (ri + 1), [])
-            if not vs:
-                return None
-            cnt = Counter(vs)
-            idx, top_count = cnt.most_common(1)[0]
-            idx -= 1
-            if idx < 0 or idx >= len(short[ri]):
-                return None
-            sc = short[ri]
-            margin = float(sc[1][0] - sc[0][0]) if len(sc) > 1 else 9.0
-            vote_ok = bool(top_count >= 2)
-            override = bool(idx >= 1)
-            slot_ok = bool(vote_ok and (margin >= GATE_MARGIN or override))
-            if not slot_ok:
-                confident = False
-            gate.append({"ref": ri + 1, "chosen": idx + 1, "margin": round(margin, 4),
-                         "override": override, "votes": vs, "ok": slot_ok})
-            _, cx, cy = sc[idx]
+            idx = rows.get("r%d" % (ri + 1))
+            if idx is None or idx < 1 or idx > len(short[ri]):
+                return {"ok": True, "submit": False,
+                        "answered": 1 if (txt or "").strip() else 0,
+                        "points": [], "answer": "", "task": "order3",
+                        "method": "cv-qwen", "raws": {ORDER3_MODEL: raw}}
+            gate.append({"ref": ri + 1, "chosen": idx, "cands": len(short[ri])})
+            _, cx, cy = short[ri][idx - 1]
             picks.append((cx, cy))
         if len({tuple(p) for p in picks}) < 3:
-            return None
-        return {"ok": True, "submit": confident,
+            return {"ok": True, "submit": False, "answered": 1,
+                    "points": [], "answer": "", "task": "order3",
+                    "method": "cv-qwen", "raws": {ORDER3_MODEL: raw}}
+        return {"ok": True, "submit": True, "answered": 1,
                 "points": [[int(x), int(y)] for x, y in picks],
                 "answer": ";".join("%d,%d" % (x, y) for x, y in picks),
-                "task": "order3", "method": "cv-vlm", "votes": votes,
-                "gate": gate, "raws": raws}
+                "task": "order3", "method": "cv-qwen",
+                "gate": gate, "raws": {ORDER3_MODEL: raw}}
     except Exception:
         return None
 
@@ -1033,13 +1005,14 @@ def solve_order3_global(scene_b64, ref_b64, key):
 
 
 def solve_order3(scene_b64, ref_b64, key):
-    # Global numbered-scene + 3-model vote (no silhouette pre-filter). No heavy chamfer
-    # fallback: it is slow (~60s) and, with one model answering, still gated anyway.
-    g = solve_order3_global(scene_b64, ref_b64, key)
-    if g:
-        return g
+    # Chamfer-candidate sheet + qwen (submit qwen's pick). Chamfer pre-filter keeps the
+    # right object in the shortlist and removes look-alikes, which is what made qwen
+    # accurate on the known-success samples.
+    r = solve_order3_vlm(scene_b64, ref_b64, key)
+    if r:
+        return r
     return {"ok": True, "submit": False, "points": [], "answer": "",
-            "task": "order3", "method": "global-vlm", "reason": "no-detection"}
+            "task": "order3", "method": "cv-qwen", "reason": "no-detection"}
 
 
 def _grid_numbered_uri(img_b64, rows, cols):
