@@ -147,6 +147,34 @@ def fetch(s, url, referer=None):
     return r
 
 
+def login_http(cfg):
+    """Login Onlyfaucet: POST /auth/login {wallet, csrf} — Turnstile sedang OFF."""
+    email = (cfg.get("email") or "").strip()
+    if not email:
+        log("login: 'email' kosong di config_ofa.json")
+        return False
+    s = build_session(cfg)
+    try:
+        r = s.get(BASE + "/", timeout=30)
+        csrf = (re.search(r'name="csrf_token_name" value="([^"]+)"', r.text) or [None, ""])[1]
+        if not csrf:
+            log("login: csrf_token_name nggak ketemu")
+            return False
+        r2 = s.post(BASE + "/auth/login",
+                    data={"wallet": email, "csrf_token_name": csrf},
+                    headers={"Referer": BASE + "/", "Origin": BASE},
+                    timeout=30, allow_redirects=True)
+        ok = "logout" in (r2.text or "").lower()
+        log(f"login {email}: {'OK' if ok else 'GAGAL'}")
+        if ok:
+            cfg["cookies"] = {c.name: c.value for c in s.cookies.jar}
+            save_cfg(cfg)
+        return ok
+    except Exception as e:
+        log("login error:", str(e)[:120])
+        return False
+
+
 # --- puzzle visual (via trixvler /solve-puzzle) -----------------------------
 def parse_indices(text):
     m = re.search(r"\{[^{}]*indices[^{}]*\}", text or "", re.I | re.S)
@@ -314,7 +342,30 @@ def ensure_cf(cfg, args):
     return build_session(cfg)
 
 
+_consec_fail = 0
+
+
+def block_secs(html):
+    """Return remaining unlock seconds if the page is the 'temporarily blocked' page,
+    else None. OnlyFaucet blocks after repeated failed captchas."""
+    h = html or ""
+    low = h.lower()
+    if "temporarily blocked" not in low and "multiple failed captcha" not in low:
+        return None
+    seg = h
+    m = re.search(r'id="block-countdown"[^>]*>(.*?)</span>', h, re.I | re.S)
+    if m:
+        seg = m.group(1)
+    mm = re.search(r"(\d+)\s*minute", seg, re.I)
+    ss = re.search(r"(\d+)\s*second", seg, re.I)
+    mins = int(mm.group(1)) if mm else 0
+    secs = int(ss.group(1)) if ss else 0
+    total = mins * 60 + secs
+    return total if total > 0 else 300
+
+
 def claim_attempt(cfg, args):
+    global _consec_fail
     s = ensure_cf(cfg, args)
     r = fetch(s, FAUCET_URL)
     if cf_blocked(r.text) and not args.no_cf:
@@ -333,13 +384,22 @@ def claim_attempt(cfg, args):
         log("MASIH kena Cloudflare challenge.")
         return
     if 'loginform' in r.text.lower() or '/auth/login' in r.text:
-        log("Session LOGIN habis — jalankan: python3 onlyfaucet.py --login")
-        return
+        log("Session LOGIN habis — auto login...")
+        if login_http(cfg):
+            s = build_session(cfg)
+            r = fetch(s, FAUCET_URL)
+        else:
+            log("auto login gagal — isi 'email' di config_ofa.json atau jalankan --login")
+            return
     if r.status_code != 200:
         log("status bukan 200:", r.status_code)
         return
 
     html = r.text
+    bs = block_secs(html)
+    if bs is not None:
+        log(f"AKUN DIBLOK sementara (failed captcha) — unlock dlm {bs}s")
+        return ('block', bs)
     form = re.search(r'<form[^>]*id="([^"]+)"[^>]*action="([^"]+)"', html)
     if not form:
         form = re.search(r'<form[^>]*action="([^"]+)"[^>]*id="([^"]+)"', html)
@@ -409,20 +469,24 @@ def claim_attempt(cfg, args):
             break
         time.sleep(2)
     body = rr.text or ""
+    bs = block_secs(body)
+    if bs is not None:
+        log(f"AKUN DIBLOK sementara stlh submit — unlock dlm {bs}s")
+        return ('block', bs)
     sent = bool(re.search(r'has been sent to your FaucetPay account', body, re.I))
     failed = bool(re.search(r'Verification failed', body, re.I))
-    if sent:
+    counted = bool(before is not None and after is not None and after > before)
+    if sent or counted:
         ok = True
-    elif failed:
-        ok = False
     else:
-        ok = bool(before is not None and after is not None and after > before)
-        if not ok and 'please wait' in body.lower():
-            ok = True
-    log("HASIL:", f"claims {before}->{after}",
-        "CLAIM OK (toast: sent)" if sent else
-        ("GAGAL (toast: Verification failed)" if failed else
-         ("CLAIM OK" if ok else "(gagal / belum pasti)")))
+        ok = False
+    if ok:
+        _consec_fail = 0
+    elif failed or before is not None:
+        _consec_fail += 1
+    log("HASIL:", f"claims {before}->{after}", f"consec_fail={_consec_fail}",
+        "CLAIM OK (sent)" if ok else
+        ("GAGAL (Verification failed)" if failed else "(gagal / belum pasti)"))
     try:
         dirs = sorted([d for d in os.listdir("ofa_attempts")
                        if os.path.isdir(os.path.join("ofa_attempts", d))], reverse=True)
@@ -433,7 +497,7 @@ def claim_attempt(cfg, args):
                            "task": task if captcha_needed else None}, f)
     except Exception:
         pass
-    return 'posted'
+    return 'ok' if ok else 'fail'
 
 
 def choose_currency(cfg):
@@ -461,6 +525,8 @@ def main():
                     help="buka faucet di Seledroid, lu login manual, lalu simpan semua cookie")
     ap.add_argument("--input", action="store_true",
                     help="prompt input cookie + UA langsung dari terminal")
+    ap.add_argument("--pick", action="store_true",
+                    help="prompt pilih currency (default pakai config)")
     ap.add_argument("--loop", action="store_true", help="(default sudah loop; flag ini diabaikan)")
     ap.add_argument("--delay", type=int, default=15, help="jeda antar claim (detik, default 15)")
     ap.add_argument("--skip-delay", type=int, default=8, help="jeda sebelum refresh saat task di-skip (default 8)")
@@ -476,47 +542,58 @@ def main():
 
     if not args.login and not args.probe:
         saved = cfg.get("cookies") or {}
-        log("=== COOKIE ===")
-        if saved:
-            log(f"Cookie tersimpan: {list(saved.keys())}")
-            log("Paste cookie baru, atau tekan Enter buat pakai yang tersimpan.")
-        else:
-            log("Paste cookie string (name=value; name2=value2; ...), Enter 2x kalau selesai.")
-        lines = []
-        while True:
-            try:
-                line = input()
-            except EOFError:
-                break
-            if line.strip() == "":
-                if lines or saved:
-                    break
-                continue
-            lines.append(line.strip())
-        raw = "; ".join(lines).strip()
-        if raw:
-            cookies = {}
-            for part in raw.split(";"):
-                part = part.strip()
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    cookies[k.strip()] = v.strip()
-            log(f"Ketemu {len(cookies)} cookie: {list(cookies.keys())}")
-            if cookies:
-                cfg["cookies"] = cookies
+        email = (cfg.get("email") or "").strip()
+        if args.input or (not saved and not email):
+            log("=== COOKIE ===")
+            if saved:
+                log(f"Cookie tersimpan: {list(saved.keys())}")
+                log("Paste cookie baru, atau tekan Enter buat pakai yang tersimpan.")
+            else:
+                log("Paste cookie string (name=value; name2=value2; ...), Enter 2x kalau selesai.")
+            lines = []
+            while True:
                 try:
-                    ua = input(">>> User-Agent (Enter = pakai default): ").strip()
+                    line = input()
                 except EOFError:
-                    ua = ""
-                if ua:
-                    cfg["user_agent"] = ua
-                save_cfg(cfg)
-                log("Cookie disimpan.")
-        elif not saved:
-            log("Gak ada cookie, batal.")
-            return
+                    break
+                if line.strip() == "":
+                    if lines or saved:
+                        break
+                    continue
+                lines.append(line.strip())
+            raw = "; ".join(lines).strip()
+            if raw:
+                cookies = {}
+                for part in raw.split(";"):
+                    part = part.strip()
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        cookies[k.strip()] = v.strip()
+                log(f"Ketemu {len(cookies)} cookie: {list(cookies.keys())}")
+                if cookies:
+                    cfg["cookies"] = cookies
+                    try:
+                        ua = input(">>> User-Agent (Enter = pakai default): ").strip()
+                    except EOFError:
+                        ua = ""
+                    if ua:
+                        cfg["user_agent"] = ua
+                    save_cfg(cfg)
+                    log("Cookie disimpan.")
+            elif not saved:
+                log("Gak ada cookie, batal.")
+                return
 
-        cur = choose_currency(cfg)
+        if not (cfg.get("cookies") or {}).get("ci_session") and email:
+            log("session belum ada — auto login:", email)
+            login_http(cfg)
+
+        if args.pick:
+            cur = choose_currency(cfg)
+        else:
+            cur = (cfg.get("currency") or "sol").lower()
+            if cur not in CURRENCIES:
+                cur = "sol"
         cfg["currency"] = cur
         save_cfg(cfg)
         FAUCET_URL = BASE + "/faucet/currency/" + cur
@@ -573,10 +650,14 @@ def main():
             log("attempt error:", str(e)[:200]); res = 'error'
         if args.once:
             break
-        if res == 'blocked':
+        if isinstance(res, tuple) and res and res[0] == 'block':
+            wait = int(res[1]) + 15
+        elif res == 'blocked':
             wait = args.block_delay
         elif res == 'skip':
             wait = args.skip_delay
+        elif res == 'fail':
+            wait = args.delay + min(150, 25 * max(1, _consec_fail))
         else:
             wait = args.delay
         nxt = time.strftime('%H:%M:%S', time.localtime(time.time() + wait))
