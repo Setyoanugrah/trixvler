@@ -983,15 +983,24 @@ def _parse_global(txt, n):
 
 
 def _ask_global(imgs, prompt, key, mt=160):
+    """Ask the ensemble in parallel, but spread models across the key pool so they do
+    not all hammer the primary key at once (per-key throttling made claude come back
+    empty). Prefer the two models that actually answer today."""
     raws = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(MODELS))) as ex:
-        futs = {ex.submit(call, key, imgs, prompt, mt, m, 24.0): m for m in MODELS}
+    ks = keys() or [key]
+    order = [m for m in MODELS if m in ("qwen4-max", "claude-fable-5.2")]
+    order += [m for m in MODELS if m not in order]
+
+    def _one(m, kstart):
+        try:
+            return m, call(kstart, imgs, prompt, mt, m, 22.0)
+        except Exception:
+            return m, ""
+
+    with ThreadPoolExecutor(max_workers=max(1, len(order))) as ex:
+        futs = [ex.submit(_one, m, ks[i % len(ks)]) for i, m in enumerate(order)]
         for f in as_completed(futs):
-            m = futs[f]
-            try:
-                txt = f.result()
-            except Exception:
-                continue
+            m, txt = f.result()
             if (txt or "").strip():
                 raws[m] = txt
     return raws
@@ -1065,16 +1074,13 @@ def solve_order3_global(scene_b64, ref_b64, key):
 
 
 def solve_order3(scene_b64, ref_b64, key):
-    # Primary: global numbered-scene + 3-model vote (no silhouette pre-filter).
+    # Global numbered-scene + 3-model vote (no silhouette pre-filter). No heavy chamfer
+    # fallback: it is slow (~60s) and, with one model answering, still gated anyway.
     g = solve_order3_global(scene_b64, ref_b64, key)
-    if g and g.get("ok") and g.get("answered"):
+    if g:
         return g
-    # Only if the models gave nothing (rate-limit) try the older per-ref sheet method.
-    r = solve_order3_vlm(scene_b64, ref_b64, key)
-    if r:
-        return r
     return {"ok": True, "submit": False, "points": [], "answer": "",
-            "task": "order3", "method": "global-vlm", "reason": "no-vlm-votes"}
+            "task": "order3", "method": "global-vlm", "reason": "no-detection"}
 
 
 def _grid_numbered_uri(img_b64, rows, cols):
