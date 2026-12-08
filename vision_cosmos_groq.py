@@ -71,8 +71,8 @@ def _ask(sheet):
     if not ok:
         return None
     uri = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
-    body = {"model": GROQ_MODEL, "temperature": 0, "max_completion_tokens": 1000,
-            "reasoning_effort": "low",
+    body = {"model": GROQ_MODEL, "temperature": 0, "max_completion_tokens": 400,
+            "reasoning_effort": "none",
             "messages": [
                 {"role": "system", "content": "Precise visual matcher. Be brief."},
                 {"role": "user", "content": [
@@ -83,16 +83,28 @@ def _ask(sheet):
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
         for key in (GROQ_KEYS or [""]):
-            out = subprocess.run(
-                ["curl", "-s", "--max-time", "45", GROQ_URL,
-                 "-H", "Authorization: Bearer " + key,
-                 "-H", "Content-Type: application/json",
-                 "--data-binary", "@" + pf],
-                capture_output=True, text=True).stdout
-            try:
-                j = json.loads(out)
-            except Exception:
-                continue
+            for attempt in range(3):
+                out = subprocess.run(
+                    ["curl", "-s", "--max-time", "45", GROQ_URL,
+                     "-H", "Authorization: Bearer " + key,
+                     "-H", "Content-Type: application/json",
+                     "--data-binary", "@" + pf],
+                    capture_output=True, text=True).stdout
+                try:
+                    j = json.loads(out)
+                except Exception:
+                    j = {"error": {"message": "bad-json: " + out[:80]}}
+                if "error" not in j:
+                    break
+                msg = str(j.get("error"))[:160]
+                try:
+                    with open("/tmp/cosmos_groq.err", "a") as ef:
+                        ef.write("%s attempt=%d %s\n" % (time.strftime("%H:%M:%S"), attempt + 1, msg))
+                except Exception:
+                    pass
+                if "429" not in msg and "rate" not in msg.lower():
+                    break
+                time.sleep(3 + 2 * attempt)
             if "error" in j:
                 continue
             msg = j["choices"][0]["message"]
