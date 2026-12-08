@@ -50,32 +50,26 @@ def _parse(txt, w=320, h=380):
     return cand[:3] if len(cand) >= 3 else None
 
 
-def _snap(img, pts):
-    """Move each point onto the nearest detected object centroid (if close)."""
+def _ids_for(img, pts):
+    """Map each point to the nearest detected object id; returns (ids, cands)."""
     try:
         import vision_cosmos_cv as cv
         cands = cv._candidates(img)
     except Exception:
-        return pts
-    if not cands:
-        return pts
-    out = []
+        return [None] * len(pts), None
+    ids = []
     for x, y in pts:
-        best = min(cands, key=lambda d: (d["cx"] - x) ** 2 + (d["cy"] - y) ** 2)
-        d2 = (best["cx"] - x) ** 2 + (best["cy"] - y) ** 2
-        if d2 <= 70 ** 2:
-            out.append([int(round(best["cx"])), int(round(best["cy"]))])
-        else:
-            out.append([x, y])
-    if len({tuple(p) for p in out}) != 3:
-        return pts
-    return out
+        if not cands:
+            ids.append(None)
+            continue
+        bi = min(range(len(cands)), key=lambda i: (cands[i]["cx"] - x) ** 2 + (cands[i]["cy"] - y) ** 2)
+        d2 = (cands[bi]["cx"] - x) ** 2 + (cands[bi]["cy"] - y) ** 2
+        ids.append(bi if d2 <= 70 ** 2 else None)
+    return ids, cands
 
 
-def solve(img_b64):
-    t0 = time.time()
-    if not EMP_KEYS:
-        return None
+def _one(img_b64):
+    """One Empero call -> 3 points, or None."""
     body = {"model": EMP_MODEL, "temperature": 0, "max_tokens": 500,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": PROMPT},
@@ -99,23 +93,81 @@ def solve(img_b64):
                 continue
             msg = j["choices"][0]["message"]
             pts = _parse((msg.get("content") or "") + "\n" + (msg.get("reasoning") or ""))
-            if not pts:
-                continue
-            try:
-                import vision_cosmos_cv as cv
-                img = cv._decode(img_b64)
-                if img is not None:
-                    pts = _snap(img, pts)
-            except Exception:
-                pass
-            return {"ok": True, "pts": pts, "method": "empero", "votes": 1, "reqs": 1,
-                    "ms": int((time.time() - t0) * 1000)}
+            if pts:
+                return pts
     finally:
         try:
             os.unlink(pf)
         except Exception:
             pass
     return None
+
+
+def solve(img_b64, runs_wanted=3):
+    """Self-consistency: up to 3 Empero runs, majority per reference.
+
+    Each run's points are snapped to detected object ids. A run pair that
+    agrees on all three stops early. Ties fall back to the first run.
+    """
+    t0 = time.time()
+    if not EMP_KEYS:
+        return None
+    img = None
+    try:
+        import vision_cosmos_cv as cv
+        img = cv._decode(img_b64)
+    except Exception:
+        pass
+
+    runs = []
+    for _ in range(max(1, runs_wanted)):
+        pts = _one(img_b64)
+        if not pts:
+            continue
+        ids, cands = _ids_for(img, pts) if img is not None else ([None] * 3, None)
+        runs.append({"ids": ids, "pts": pts, "cands": cands})
+        if len(runs) >= 2 and runs[-1]["ids"] == runs[-2]["ids"] and None not in runs[-1]["ids"]:
+            break
+    if not runs:
+        return None
+
+    picks = []
+    for pos in range(3):
+        votes = {}
+        for r in runs:
+            v = r["ids"][pos]
+            if v is not None:
+                votes[v] = votes.get(v, 0) + 1
+        if votes:
+            best = max(votes, key=lambda k: (votes[k], -picks.count(k)))
+            picks.append(best)
+        else:
+            picks.append(None)
+
+    # resolve duplicates: try another id from the votes, else keep raw point
+    for pos in range(3):
+        if picks[pos] is None or picks[pos] in picks[:pos]:
+            alts = []
+            for r in runs:
+                v = r["ids"][pos]
+                if v is not None and v not in picks[:pos] and v not in picks[pos + 1:]:
+                    alts.append(v)
+            if alts:
+                picks[pos] = alts[0]
+            else:
+                picks[pos] = None
+
+    out = []
+    for pos in range(3):
+        if picks[pos] is not None:
+            d = runs[0]["cands"][picks[pos]]
+            out.append([int(round(d["cx"])), int(round(d["cy"]))])
+        else:
+            out.append(runs[0]["pts"][pos])
+    if len({tuple(p) for p in out}) != 3:
+        return None
+    return {"ok": True, "pts": out, "method": "empero", "votes": len(runs),
+            "reqs": len(runs), "ms": int((time.time() - t0) * 1000)}
 
 
 def main():
