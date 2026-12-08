@@ -25,6 +25,7 @@ PROMPT = (
     "find the object matching each reference by SILHOUETTE (ignore color/rotation). "
     "CRITICAL: saucer/UFO = dome on a wide flat disk, NOT a ringed planet (round ball with thin ring). "
     "comet = round head with ONE pointed tail, NOT a satellite (body with panels). "
+    "star = five sharp points, one flat polygon, NO round disk; sun = visible round ball surrounded by many short triangular rays. "
     "Do NOT pick the reference icons themselves. "
     "Output ONLY JSON: {\"refs\":[\"name1\",\"name2\",\"name3\"],\"pts\":[[x,y],[x,y],[x,y]]} "
     "with the CENTER pixel of each match."
@@ -103,7 +104,9 @@ def _one(img_b64):
     return None
 
 
-def solve(img_b64, runs_wanted=3):
+def solve(img_b64, runs_wanted=None):
+    if runs_wanted is None:
+        runs_wanted = int(os.environ.get("EMP_RUNS", "1"))
     """Self-consistency: up to 3 Empero runs, majority per reference.
 
     Each run's points are snapped to detected object ids. A run pair that
