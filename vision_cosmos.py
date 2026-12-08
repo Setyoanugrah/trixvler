@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Cosmos solver entrypoint.
 
-Order: Groq vision (CV-shortlist sheet) -> pure OpenCV Hu moments -> bansos
-ensemble. Every step returns the same JSON shape; the first ok wins.
+Order: Groq vision (qwen3.8-27b) -> bansos ensemble. Same JSON shape from both;
+the first ok wins.
 """
 import io
 import json
@@ -28,16 +28,6 @@ def main():
                 return
         except Exception as e:
             sys.stderr.write("groq skip: %s\n" % str(e)[:120])
-    if img:
-        try:
-            sys.path.insert(0, here)
-            import vision_cosmos_cv as c
-            r = c.solve(img)
-            if r and r.get("ok"):
-                print(json.dumps(r))
-                return
-        except Exception as e:
-            sys.stderr.write("cv skip: %s\n" % str(e)[:120])
     sys.stdin = io.StringIO(raw)
     target = os.path.join(here, "vision_cosmos_bansos.py")
     try:
