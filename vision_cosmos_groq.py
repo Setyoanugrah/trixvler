@@ -25,6 +25,10 @@ GROQ_URL = os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/chat/compl
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 GROQ_KEYS = [k.strip() for k in (os.environ.get("GROQ_KEY") or "").split(",") if k.strip()]
 
+SUBQ_URL = os.environ.get("SUBQ_URL", "https://api.subq.ai/v1/chat/completions")
+SUBQ_MODEL = os.environ.get("SUBQ_MODEL", "subq-savant-1.4")
+SUBQ_KEY = (os.environ.get("SUBQ_KEY") or "").strip()
+
 REF_BOXES = ((0.125, 0.02, 0.41, 0.155),
              (0.42, 0.02, 0.67, 0.155),
              (0.68, 0.02, 0.945, 0.155))
@@ -116,59 +120,82 @@ def _sheet(refs_crops, obj_crops):
     return np.vstack(rows)
 
 
-def _ask(sheet, n):
-    ok, buf = cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    if not ok:
-        return None
-    uri = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
-    body = {"model": GROQ_MODEL, "temperature": 0, "max_completion_tokens": 450,
-            "reasoning_effort": "none",
-            "messages": [
-                {"role": "system", "content": "Precise visual matcher. Be brief."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": PROMPT},
-                    {"type": "image_url", "image_url": {"url": uri}}]}]}
+def _call(url, key, body, timeout=45):
+    """POST one chat/completions body; returns parsed JSON or {'error': ...}."""
     fd, pf = tempfile.mkstemp(suffix=".json", prefix="cosgroq-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
-        j = None
-        for key in (GROQ_KEYS or [""]):
-            for attempt in range(3):
-                out = subprocess.run(
-                    ["curl", "-s", "--max-time", "45", GROQ_URL,
-                     "-H", "Authorization: Bearer " + key,
-                     "-H", "Content-Type: application/json",
-                     "--data-binary", "@" + pf],
-                    capture_output=True, text=True).stdout
-                try:
-                    j = json.loads(out)
-                except Exception:
-                    j = {"error": {"message": "bad-json: " + out[:80]}}
-                if "error" not in j:
-                    break
-                msg = str(j.get("error"))[:160]
-                try:
-                    with open(os.path.expanduser("~/.cosmos_groq.err"), "a") as ef:
-                        ef.write("%s attempt=%d %s\n" % (time.strftime("%H:%M:%S"), attempt + 1, msg))
-                except Exception:
-                    pass
-                if "429" not in msg and "rate" not in msg.lower():
-                    break
-                time.sleep(3 + 2 * attempt)
-            if "error" in j:
-                continue
-            msg = j["choices"][0]["message"]
-            txt = (msg.get("content") or "") + "\n" + (msg.get("reasoning") or "")
-            picks = _parse(txt, n)
-            if picks:
-                return picks, txt[-80:]
+        out = subprocess.run(
+            ["curl", "-s", "--max-time", str(timeout), url,
+             "-H", "Authorization: Bearer " + key,
+             "-H", "Content-Type: application/json",
+             "--data-binary", "@" + pf],
+            capture_output=True, text=True).stdout
+        try:
+            return json.loads(out)
+        except Exception:
+            return {"error": {"message": "bad-json: " + out[:80]}}
     finally:
         try:
             os.unlink(pf)
         except Exception:
             pass
+
+
+def _ask(sheet, n):
+    ok, buf = cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        return None
+    uri = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
+    messages = [
+        {"role": "system", "content": "Precise visual matcher. Be brief."},
+        {"role": "user", "content": [
+            {"type": "text", "text": PROMPT},
+            {"type": "image_url", "image_url": {"url": uri}}]}]
+
+    for key in GROQ_KEYS:
+        body = {"model": GROQ_MODEL, "temperature": 0, "max_completion_tokens": 450,
+                "reasoning_effort": "none", "messages": messages}
+        j = None
+        for attempt in range(3):
+            j = _call(GROQ_URL, key, body)
+            if "error" not in j:
+                break
+            msg = str(j.get("error"))[:160]
+            try:
+                with open(os.path.expanduser("~/.cosmos_groq.err"), "a") as ef:
+                    ef.write("%s groq attempt=%d %s\n" % (time.strftime("%H:%M:%S"), attempt + 1, msg))
+            except Exception:
+                pass
+            if "429" not in msg and "rate" not in msg.lower():
+                break
+            time.sleep(3 + 2 * attempt)
+        if j and "error" not in j:
+            m = j["choices"][0]["message"]
+            txt = (m.get("content") or "") + "\n" + (m.get("reasoning") or "")
+            picks = _parse(txt, n)
+            if picks:
+                return picks, txt[-80:], "groq"
+
+    if SUBQ_KEY:
+        body = {"model": SUBQ_MODEL, "temperature": 1, "max_tokens": int(os.environ.get("SUBQ_MAX_TOKENS", "3000")),
+                "reasoning_effort": "low", "messages": messages}
+        j = _call(SUBQ_URL, SUBQ_KEY, body, timeout=150)
+        if "error" not in j:
+            m = j["choices"][0]["message"]
+            txt = (m.get("content") or "") + "\n" + (m.get("reasoning") or "")
+            picks = _parse(txt, n)
+            if picks:
+                return picks, txt[-80:], "subq"
+        else:
+            try:
+                with open(os.path.expanduser("~/.cosmos_groq.err"), "a") as ef:
+                    ef.write("%s subq %s\n" % (time.strftime("%H:%M:%S"), str(j.get("error"))[:160]))
+            except Exception:
+                pass
     return None
+
 
 
 def _parse(txt, n):
@@ -205,10 +232,10 @@ def solve(img_b64):
     ans = _ask(sheet, len(cands))
     if not ans:
         return None
-    picks, raw = ans
+    picks, raw, provider = ans
     chosen = [cands[n - 1] for n in picks]
     pts = [[int(round(d["cx"])), int(round(d["cy"]))] for d in chosen]
-    return {"ok": True, "pts": pts, "method": "groq", "votes": 1, "reqs": 1,
+    return {"ok": True, "pts": pts, "method": provider, "votes": 1, "reqs": 1,
             "picks": picks, "raw": raw, "ms": int((time.time() - t0) * 1000)}
 
 
