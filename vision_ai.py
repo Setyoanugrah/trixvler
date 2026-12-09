@@ -6,6 +6,9 @@ URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
 EMP_URL = os.environ.get("EMP_URL", "https://api.empero.org/v1/chat/completions")
 EMP_MODEL = os.environ.get("EMP_MODEL", "empero/otter-alpha")
 EMP_KEYS = [k.strip() for k in ((os.environ.get("EMP_API_KEY") or os.environ.get("EMP_KEY") or "").split(",")) if k.strip()]
+GROQ_URL = os.environ.get("GROQ_URL", "https://api.groq.com/openai/v1/chat/completions")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_KEYS = [k.strip() for k in (os.environ.get("GROQ_KEY") or "").split(",") if k.strip()]
 
 
 def _envfile(name):
@@ -267,6 +270,20 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
                 time.sleep(0.4)
             continue
         return txt
+    if GROQ_KEYS:
+        gbody = dict(body)
+        gbody["model"] = GROQ_MODEL
+        if "max_tokens" in gbody:
+            gbody["max_completion_tokens"] = gbody.pop("max_tokens")
+        for k in GROQ_KEYS:
+            left = timeout - (time.time() - t0)
+            if left <= 2:
+                break
+            try:
+                return _call_once(k, gbody, max(2.0, left), url=GROQ_URL)
+            except Exception as e:
+                errs.append("groq: " + str(e)[:100])
+                continue
     if EMP_KEYS:
         ebody = dict(body)
         ebody["model"] = EMP_MODEL
