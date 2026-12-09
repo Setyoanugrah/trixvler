@@ -245,15 +245,50 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
         content.append({"type": "image_url", "image_url": {"url": b}})
     body = {"model": model or MODEL, "temperature": 0, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": content}]}
-    order = [key] + [k for k in keys() if k != key]
     errs = []
     last = ""
     t0 = time.time()
+
+    # Groq first: best accuracy on the monster benchmark (95.8%).
+    if GROQ_KEYS:
+        gbody = dict(body)
+        gbody["model"] = GROQ_MODEL
+        if "max_tokens" in gbody:
+            gbody["max_completion_tokens"] = gbody.pop("max_tokens")
+        for k in GROQ_KEYS:
+            left = timeout - (time.time() - t0)
+            if left <= 2:
+                break
+            try:
+                return _call_once(k, gbody, max(2.0, left), url=GROQ_URL)
+            except Exception as e:
+                errs.append("groq: " + str(e)[:100])
+                msg = str(e).lower()
+                if "rate limit" in msg or "429" in msg or "tokens" in msg:
+                    continue
+                break
+
+    # Empero second: free, no strict quota.
+    if EMP_KEYS:
+        ebody = dict(body)
+        ebody["model"] = EMP_MODEL
+        for k in EMP_KEYS:
+            left = timeout - (time.time() - t0)
+            if left <= 2:
+                break
+            try:
+                return _call_once(k, ebody, max(2.0, left), url=EMP_URL)
+            except Exception as e:
+                errs.append("empero: " + str(e)[:100])
+                break
+
+    # bansos last: frequently down.
+    order = [key] + [k for k in keys() if k != key]
     for i, k in enumerate(order):
         left = timeout - (time.time() - t0)
         if i > 0 and left <= 2:
             break
-        budget = timeout if i == 0 else max(2.0, left)
+        budget = max(2.0, left)
         try:
             txt = _call_once(k, body, budget)
         except Exception as e:
@@ -270,36 +305,9 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
                 time.sleep(0.4)
             continue
         return txt
-    if GROQ_KEYS:
-        gbody = dict(body)
-        gbody["model"] = GROQ_MODEL
-        if "max_tokens" in gbody:
-            gbody["max_completion_tokens"] = gbody.pop("max_tokens")
-        for k in GROQ_KEYS:
-            left = timeout - (time.time() - t0)
-            if left <= 2:
-                break
-            try:
-                return _call_once(k, gbody, max(2.0, left), url=GROQ_URL)
-            except Exception as e:
-                errs.append("groq: " + str(e)[:100])
-                continue
-    if EMP_KEYS:
-        ebody = dict(body)
-        ebody["model"] = EMP_MODEL
-        for k in EMP_KEYS:
-            left = timeout - (time.time() - t0)
-            if left <= 2:
-                break
-            try:
-                return _call_once(k, ebody, max(2.0, left), url=EMP_URL)
-            except Exception as e:
-                errs.append("empero: " + str(e)[:100])
-                break
     if errs:
-        raise RuntimeError("bansos-failed: " + " | ".join(errs[-3:]))
+        raise RuntimeError("ai-failed: " + " | ".join(errs[-3:]))
     return last
-
 
 def p_cells(text):
     text = text or ""
