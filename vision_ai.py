@@ -3,6 +3,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 URL = os.environ.get("BANSOS_URL", "https://bansos.gratis/v1/chat/completions")
+EMP_URL = os.environ.get("EMP_URL", "https://api.empero.org/v1/chat/completions")
+EMP_MODEL = os.environ.get("EMP_MODEL", "empero/otter-alpha")
+EMP_KEYS = [k.strip() for k in ((os.environ.get("EMP_API_KEY") or os.environ.get("EMP_KEY") or "").split(",")) if k.strip()]
 
 
 def _envfile(name):
@@ -204,12 +207,12 @@ def ref_uri(ref_b64):
     return "data:%s;base64,%s" % (mime, ref_b64)
 
 
-def _call_once(key, body, timeout):
+def _call_once(key, body, timeout, url=None):
     fd, tmp = tempfile.mkstemp(suffix=".json", prefix="crow-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(body, f)
-        out = subprocess.run(["curl", "-sS", "--max-time", str(timeout), "-X", "POST", URL,
+        out = subprocess.run(["curl", "-sS", "--max-time", str(timeout), "-X", "POST", url or URL,
             "-H", "Authorization: Bearer " + key, "-H", "Content-Type: application/json",
             "-H", "User-Agent: " + UA, "--data-binary", "@" + tmp],
             capture_output=True, text=True).stdout
@@ -264,6 +267,18 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
                 time.sleep(0.4)
             continue
         return txt
+    if EMP_KEYS:
+        ebody = dict(body)
+        ebody["model"] = EMP_MODEL
+        for k in EMP_KEYS:
+            left = timeout - (time.time() - t0)
+            if left <= 2:
+                break
+            try:
+                return _call_once(k, ebody, max(2.0, left), url=EMP_URL)
+            except Exception as e:
+                errs.append("empero: " + str(e)[:100])
+                break
     if errs:
         raise RuntimeError("bansos-failed: " + " | ".join(errs[-3:]))
     return last
