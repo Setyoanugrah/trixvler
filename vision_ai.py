@@ -1157,7 +1157,7 @@ def solve(scene_b64, ref_b64, prompt, key):
         r = solve_order3(scene_b64, ref_b64, key)
         return r
     task, eye_n = parse_task(prompt)
-    mont = montage_b64(scene_b64)
+    mont = montage_b64(scene_b64, scale=float(os.environ.get("MONT_SCALE", "1.5")))
     imgs = ["data:image/jpeg;base64," + mont]
     ru = ref_uri(ref_b64)
     if ru:
