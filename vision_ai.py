@@ -11,6 +11,15 @@ GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 GROQ_KEYS = [k.strip() for k in (os.environ.get("GROQ_KEY") or "").split(",") if k.strip()]
 
 
+def _models_for_call():
+    """Groq answers every call with the same model, so multi-model voting just burns quota."""
+    return MODELS[:1] if GROQ_KEYS else MODELS
+
+
+def _need_votes():
+    return max(1, (len(_models_for_call()) + 1) // 2)
+
+
 def _envfile(name):
     for p in ("/tmp/mc/bansos.env", "/home/runner/bansos.env", os.path.expanduser("~/.bansos.env")):
         try:
@@ -376,7 +385,7 @@ def _ask_models(imgs, prompt, key, mt=500, tries=2):
     raws = {}
     t0 = time.time()
     for i in range(tries):
-        remaining = [m for m in MODELS if m not in raws]
+        remaining = [m for m in _models_for_call() if m not in raws]
         if not remaining:
             break
         left = ENS_BUDGET - (time.time() - t0)
@@ -394,7 +403,7 @@ def _ask_models(imgs, prompt, key, mt=500, tries=2):
                 cs = p_cells(txt)
                 if cs and len(set(cs)) >= 2:
                     raws[m] = sorted(set(cs))[:2]
-        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+        if len(raws) >= _need_votes():
             break
         if i < tries - 1:
             time.sleep(0.4)
@@ -406,7 +415,7 @@ def _ask_all_text(imgs, prompt, key, mt=500, tries=2):
     raws = {}
     t0 = time.time()
     for i in range(tries):
-        remaining = [m for m in MODELS if m not in raws]
+        remaining = [m for m in _models_for_call() if m not in raws]
         if not remaining:
             break
         left = ENS_BUDGET - (time.time() - t0)
@@ -423,7 +432,7 @@ def _ask_all_text(imgs, prompt, key, mt=500, tries=2):
                     continue
                 if (txt or "").strip():
                     raws[m] = txt
-        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+        if len(raws) >= _need_votes():
             break
         if i < tries - 1:
             time.sleep(0.4)
@@ -462,7 +471,7 @@ def _q_vote(imgs, prompt, key, keyname, kind="int", mt=1400, tries=2):
     raws = {}
     t0 = time.time()
     for i in range(tries):
-        remaining = [m for m in MODELS if m not in raws]
+        remaining = [m for m in _models_for_call() if m not in raws]
         if not remaining:
             break
         left = ENS_BUDGET - (time.time() - t0)
@@ -480,7 +489,7 @@ def _q_vote(imgs, prompt, key, keyname, kind="int", mt=1400, tries=2):
                 val = p_list8(txt, keyname)
                 if val is not None:
                     raws[m] = val
-        if len(raws) >= max(2, (len(MODELS) + 1) // 2):
+        if len(raws) >= _need_votes():
             break
         if i < tries - 1:
             time.sleep(0.4)
@@ -1115,7 +1124,7 @@ def solve_grid(img_b64, label, rows, cols, key):
     votes = {}
     raws = {}
     answered = 0
-    for m in MODELS:
+    for m in _models_for_call():
         try:
             txt = call(key, [uri], prompt, 120, model=m)
         except Exception:
