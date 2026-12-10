@@ -11,6 +11,9 @@ GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 GROQ_KEYS = [k.strip() for k in (os.environ.get("GROQ_KEY") or "").split(",") if k.strip()]
 
 
+LAST_PROVIDER = ["bansos"]
+
+
 def _models_for_call():
     """Groq answers every call with the same model, so multi-model voting just burns quota."""
     return MODELS[:1] if GROQ_KEYS else MODELS
@@ -269,6 +272,7 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
             if left <= 2:
                 break
             try:
+                LAST_PROVIDER[0] = "groq"
                 return _call_once(k, gbody, max(2.0, left), url=GROQ_URL)
             except Exception as e:
                 errs.append("groq: " + str(e)[:100])
@@ -286,6 +290,7 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
             if left <= 2:
                 break
             try:
+                LAST_PROVIDER[0] = "empero"
                 return _call_once(k, ebody, max(2.0, left), url=EMP_URL)
             except Exception as e:
                 errs.append("empero: " + str(e)[:100])
@@ -313,6 +318,7 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
             if i < len(order) - 1:
                 time.sleep(0.4)
             continue
+        LAST_PROVIDER[0] = "bansos"
         return txt
     if errs:
         raise RuntimeError("ai-failed: " + " | ".join(errs[-3:]))
@@ -359,7 +365,7 @@ def finish(cells, task):
     pts = cells_to_pts(cells)
     return {"ok": True, "cells": cells, "points": pts,
             "answer": ";".join("%d,%d" % (x, y) for x, y in pts),
-            "task": task, "method": "ai-bansos", "raw": ""}
+            "task": task, "method": "ai-" + LAST_PROVIDER[0], "raw": ""}
 
 
 def _q(imgs, prompt, key, keyname, mt=1400, tries=3):
@@ -1151,7 +1157,7 @@ def solve_grid(img_b64, label, rows, cols, key):
         pts.append(list(pts[0]))
     return {"ok": True, "task": "grid", "cells": cells, "points": pts,
             "answer": ";".join("%d,%d" % (x, y) for x, y in pts),
-            "rows": rows, "cols": cols, "votes": raws, "method": "ai-bansos"}
+            "rows": rows, "cols": cols, "votes": raws, "method": "ai-" + LAST_PROVIDER[0]}
 
 
 def solve(scene_b64, ref_b64, prompt, key):
@@ -1271,4 +1277,4 @@ if __name__ == "__main__":
         print(json.dumps(r))
     except Exception as e:
         print(json.dumps({"ok": False, "error": str(e)[:200], "points": [], "answer": "",
-                          "task": task, "method": "ai-bansos"}))
+                          "task": task, "method": "ai-" + LAST_PROVIDER[0]}))
