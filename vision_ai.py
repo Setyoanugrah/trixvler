@@ -276,6 +276,11 @@ def call(key, images_b64, prompt, max_tokens=1400, model=None, timeout=115):
                 return _call_once(k, gbody, max(2.0, left), url=GROQ_URL)
             except Exception as e:
                 errs.append("groq: " + str(e)[:100])
+                try:
+                    with open(os.path.expanduser("~/.monster_ai.err"), "a") as _ef:
+                        _ef.write("%s groq key..%s %s\n" % (time.strftime("%H:%M:%S"), k[-6:], str(e)[:140]))
+                except Exception:
+                    pass
                 msg = str(e).lower()
                 if "rate limit" in msg or "429" in msg or "tokens" in msg:
                     continue
