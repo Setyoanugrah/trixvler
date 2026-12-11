@@ -385,6 +385,8 @@ def parse_task_spec(prompt):
     if not m:
         m = re.search(r'\b(\d+)\b', t)
     count = int(m.group(1)) if m else 2
+    if re.search(r'\ball\b', t):
+        count = None
     eye = re.search(r'\bwith\s+(\d+)\s+eyes?\b', t)
     target_eye_count = int(eye.group(1)) if eye else None
     parts = tuple(p for p in ('arms', 'legs', 'wings') if p in t)
@@ -424,7 +426,7 @@ def parse_task_spec(prompt):
     else:
         task = 'unknown'
     return {
-        'task': task, 'count': max(1, min(count, 8)),
+        'task': task, 'count': None if count is None else max(1, min(count, 8)),
         'eye_count': target_eye_count, 'parts': parts,
     }
 
@@ -434,7 +436,7 @@ def parse_task(prompt):
     return spec['task'], spec['count']
 
 
-def ranked(scores, count, high=True):
+def pick(scores, count, high=True):
     scores = np.asarray(scores, dtype=float)
     if len(scores) < count or not np.all(np.isfinite(scores)):
         return [], 0.0
@@ -447,6 +449,34 @@ def ranked(scores, count, high=True):
         boundary = -boundary
     confidence = max(0.0, float(boundary) / (float(np.ptp(scores)) + 1e-6))
     return sorted(picked), min(confidence, 1.0)
+
+
+def all_matches(scores, high=True, min_frac=0.8, cap=4):
+    """'Tap all ...' -> every cell close to the best score, at least one."""
+    scores = np.asarray(scores, dtype=float)
+    if not len(scores) or not np.all(np.isfinite(scores)):
+        return [], 0.0
+    order = np.argsort(-scores if high else scores, kind='stable')
+    best = scores[order[0]]
+    out = []
+    for i in order:
+        v = scores[i]
+        if (v >= best * min_frac) if high else (best > 0 and v <= best / min_frac):
+            out.append(int(i))
+        if len(out) >= cap:
+            break
+    if not out:
+        out = [int(order[0])]
+    margin = 0.0
+    if len(out) < len(order):
+        margin = abs(scores[out[-1]] - scores[order[len(out)]]) / (float(np.ptp(scores)) + 1e-6)
+    return sorted(out), float(min(max(margin, 0.0), 1.0))
+
+
+def pick(scores, count, high=True):
+    if count is None:
+        return all_matches(scores, high)
+    return ranked(scores, count, high)
 
 
 def extremes(scores):
@@ -514,26 +544,26 @@ def solve(img, ref, prompt):
         required = set(spec['parts'])
         if required == {'arms', 'legs'}:
             scores = np.asarray([armleg_score(c) for c in cs], dtype=float)
-            idx, confidence = ranked(scores, count, high=True)
+            idx, confidence = pick(scores, count, high=True)
             method = 'armleg_cv'
         elif required == {'legs'}:
             scores = np.asarray([leg_energy(c) for c in cs], dtype=float)
-            idx, confidence = ranked(scores, count, high=True)
+            idx, confidence = pick(scores, count, high=True)
             method = 'legs_cv'
         elif required == {'arms'}:
             scores = np.asarray([arm_energy(c) for c in cs], dtype=float)
-            idx, confidence = ranked(scores, count, high=True)
+            idx, confidence = pick(scores, count, high=True)
             method = 'arms_cv'
         else:
             if ref is None:
                 return {'ok': False, 'task': task, 'error': 'missing-ref'}
             scores = dino_similarity(cs, ref, size=518)
-            idx, confidence = ranked(scores, count, high=True)
+            idx, confidence = pick(scores, count, high=True)
             method = 'dino518_fallback'
     elif task == 'eyes':
         target = spec['eye_count'] or 2
         scores = np.asarray([eye_score(c, target) for c in cs], dtype=float)
-        idx, confidence = ranked(scores, count, high=True)
+        idx, confidence = pick(scores, count, high=True)
         method = 'eye_count_cv'
     elif task == 'upside':
         scores = clip_similarity(
@@ -541,12 +571,12 @@ def solve(img, ref, prompt):
             'an upside-down cartoon monster with its feet up',
             'an upright cartoon monster',
         )
-        idx, confidence = ranked(scores, count, high=True)
+        idx, confidence = pick(scores, count, high=True)
         method = 'clip_fallback'
     elif task in ('no_legs', 'no_arms'):
         key = leg_energy if task == 'no_legs' else arm_energy
         scores = np.asarray([key(c) for c in cs], dtype=float)
-        idx, confidence = ranked(scores, count, high=False)
+        idx, confidence = pick(scores, count, high=False)
         method = f'{task}_cv'
         if confidence < 0.5:
             pos, neg = {
@@ -560,7 +590,7 @@ def solve(img, ref, prompt):
             except ImportError:
                 clip_scores = None
             if clip_scores is not None:
-                c_idx, c_conf = ranked(clip_scores, count, high=True)
+                c_idx, c_conf = pick(clip_scores, count, high=True)
                 if c_conf > confidence:
                     idx, confidence = c_idx, c_conf
                     method = f'{task}_clip'
@@ -569,7 +599,7 @@ def solve(img, ref, prompt):
             return {'ok': False, 'task': task, 'error': 'missing-ref'}
         size, high = REFERENCE_TASKS[task]
         scores = dino_similarity(cs, ref, size=size)
-        idx, confidence = ranked(scores, count, high=high)
+        idx, confidence = pick(scores, count, high=high)
         method = f'dino{size}_{"hi" if high else "lo"}'
     elif task in ('biggest_smallest', 'biggest', 'smallest'):
         scores = np.asarray([hue_bbox_size(c) for c in cs], dtype=float)
@@ -577,11 +607,11 @@ def solve(img, ref, prompt):
             idx, confidence = extremes(scores)
             method = 'hue_bbox_extremes'
         else:
-            idx, confidence = ranked(scores, count, high=(task == 'biggest'))
+            idx, confidence = pick(scores, count, high=(task == 'biggest'))
             method = 'hue_bbox_size'
     elif task == 'stripes':
         scores = np.asarray([stripe_score(c) for c in cs], dtype=float)
-        idx, confidence = ranked(scores, count, high=True)
+        idx, confidence = pick(scores, count, high=True)
         method = 'stripe_cv'
     elif task == 'different_body':
         idx, confidence = different_body_pair(cs)
@@ -592,13 +622,13 @@ def solve(img, ref, prompt):
                 'a cartoon monster with a round body',
                 'a cartoon monster with a square body',
             )
-            idx, confidence = ranked(scores, count, high=True)
+            idx, confidence = pick(scores, count, high=True)
             method = 'clip_fallback'
     else:
         return {'ok': False, 'task': task, 'error': 'unsupported-task'}
 
     points = [[CENTERS[i][0], CENTERS[i][1]] for i in idx]
-    ok = len(points) == count
+    ok = (len(points) >= 1) if count is None else (len(points) == count)
     return {
         'ok': ok, 'task': task, 'want': count, 'w': width, 'h': height,
         'found': sum(area_of(c) > 50 for c in cs), 'method': method,
