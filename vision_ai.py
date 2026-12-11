@@ -379,7 +379,12 @@ def p_list8(text, key):
     return vals if len(vals) == 8 else None
 
 
+OBJS = []
+
+
 def cells_to_pts(cells):
+    if OBJS and all(0 <= c < len(OBJS) for c in cells):
+        return [[int(round(OBJS[c]["cx"])), int(round(OBJS[c]["cy"]))] for c in cells]
     return [list(CENTERS[c]) for c in cells]
 
 
@@ -1202,21 +1207,40 @@ def solve(scene_b64, ref_b64, prompt, key):
     if _is_order3(prompt, ref_b64):
         r = solve_order3(scene_b64, ref_b64, key)
         return r
+    global OBJS
     task, eye_n = parse_task(prompt)
     EXPECT_COUNT[0] = parse_count(prompt)
-    mont = montage_b64(scene_b64, scale=float(os.environ.get("MONT_SCALE", "2.6")))
+    OBJS = []
+    mont = None
+    try:
+        import monster_detect as md
+        OBJS = md.detect(scene_b64)
+        if len(OBJS) >= 3:
+            mont = md.montage_b64(OBJS)
+        else:
+            OBJS = []
+    except Exception:
+        OBJS = []
+    if not mont:
+        mont = montage_b64(scene_b64, scale=float(os.environ.get("MONT_SCALE", "2.6")))
     imgs = ["data:image/jpeg;base64," + mont]
     ru = ref_uri(ref_b64)
     if ru:
         imgs.append(ru)
-    base = ("Image 1 is a montage of 8 monster cells; each cell has a big yellow number 0-7 at its top-left "
-            "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: " + (prompt or "") +
+    if OBJS:
+        head = ("Image 1 shows the %d monsters numbered 0-%d in reading order "
+                "(each tile has its yellow number at the top-left). "
+                "Image 2 is the reference.\nTask: " % (len(OBJS), len(OBJS) - 1))
+    else:
+        head = ("Image 1 is a montage of 8 monster cells; each cell has a big yellow number 0-7 at its top-left "
+                "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: ")
+    base = (head + (prompt or "") +
             ("\nFind ALL matching cells (1 or more)." if EXPECT_COUNT[0] is None
              else "\nFind EXACTLY %d matching cell%s." % (EXPECT_COUNT[0], "" if EXPECT_COUNT[0] == 1 else "s")))
 
     if task in ("biggest_smallest", "biggest", "smallest"):
         try:
-            sz = cv_cell_sizes(scene_b64)
+            sz = [o["area"] for o in OBJS] if OBJS else cv_cell_sizes(scene_b64)
         except Exception:
             sz = None
         if sz and len(sz) == 8 and max(sz) > 0:
