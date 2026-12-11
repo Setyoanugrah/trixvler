@@ -1319,6 +1319,28 @@ def solve(scene_b64, ref_b64, prompt, key):
     if r:
         r["raw"] = (txt or "")[-300:]
         return r
+
+    if EXPECT_COUNT[0] is None:
+        n = len(OBJS) if OBJS else 8
+        p = base + ("For EACH numbered monster decide independently whether it matches the task. "
+                    "Reply ONLY {\"flags\":[...]} with exactly %d values, each \"y\" or \"n\"." % n)
+        raws = _ask_all_text(imgs, p, key, 400)
+        flags = None
+        for txt in raws.values():
+            m = re.search(r'"flags"\s*:\s*\[([^\]]*)\]', txt or "")
+            if not m:
+                continue
+            toks = re.findall(r'\b(y|n|yes|no|true|false)\b', m.group(1), re.I)
+            if len(toks) == n:
+                flags = [t.lower() in ("y", "yes", "true") for t in toks]
+                break
+        if flags:
+            cells = [i for i, f in enumerate(flags) if f]
+            r = finish(cells, task)
+            if r:
+                r["raw"] = "flags=" + "".join("y" if f else "n" for f in flags)
+                return r
+
     return None
 
 
