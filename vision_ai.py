@@ -187,6 +187,26 @@ def cv_cell_sizes(scene_b64):
     return sizes
 
 
+def parse_count(prompt):
+    """How many cells the task asks for: 1, 2, or None = all matching."""
+    p = (prompt or "").lower()
+    if re.search(r"\ball\b", p):
+        return None
+    m = re.search(r"tap (?:the|its) (\d+)\b", p)
+    if m:
+        return int(m.group(1))
+    if "biggest" in p and "smallest" in p:
+        return 2
+    if "smallest one" in p or "biggest one" in p:
+        return 1
+    if re.search(r"\bone\b", p):
+        return 1
+    return 2
+
+
+EXPECT_COUNT = [2]
+
+
 def task_hint(task, prompt):
     t = (prompt or "").lower()
     if task == "parts":
@@ -341,7 +361,7 @@ def p_cells(text):
     for c in cs:
         if c not in out:
             out.append(c)
-    return out[:2]
+    return out
 
 
 def p_list8(text, key):
@@ -364,9 +384,15 @@ def cells_to_pts(cells):
 
 
 def finish(cells, task):
-    cells = sorted(set(cells))[:2]
-    if len(cells) < 2:
-        return None
+    cells = sorted(set(cells))
+    n = EXPECT_COUNT[0]
+    if n is None:
+        if not cells:
+            return None
+    else:
+        if len(cells) < n:
+            return None
+        cells = cells[:n]
     pts = cells_to_pts(cells)
     return {"ok": True, "cells": cells, "points": pts,
             "answer": ";".join("%d,%d" % (x, y) for x, y in pts),
@@ -413,7 +439,7 @@ def _ask_models(imgs, prompt, key, mt=500, tries=2):
                     continue
                 cs = p_cells(txt)
                 if cs and len(set(cs)) >= 2:
-                    raws[m] = sorted(set(cs))[:2]
+                    raws[m] = sorted(set(cs))[:4]
         if len(raws) >= _need_votes():
             break
         if i < tries - 1:
@@ -522,8 +548,8 @@ def _q_vote(imgs, prompt, key, keyname, kind="int", mt=1400, tries=2):
 
 def _direct(imgs, base, prompt, key, hint="", tries=2):
     p = base + (hint + " " if hint else "") + (
-        'Choose EXACTLY 2 cell numbers that satisfy the task. '
-        'No explanation. Reply ONLY: {"cells":[a,b]}')
+        'Choose the cell numbers the task asks for (1, 2 or more depending on the task). '
+        'No explanation. Reply ONLY: {"cells":[a,b,...]}')
     raws = _ask_models(imgs, p, key, 500, tries)
     if not raws:
         return [], ""
@@ -535,7 +561,7 @@ def _direct(imgs, base, prompt, key, hint="", tries=2):
     cells = sorted(c for c, v in votes.items() if v >= need)
     if len(cells) < 2:
         cells = [c for c, _ in votes.most_common(2)]
-    return sorted(cells)[:2], json.dumps(raws)
+    return sorted(cells), json.dumps(raws)
 
 
 def _data_uri(b64, default="jpeg"):
@@ -1177,13 +1203,16 @@ def solve(scene_b64, ref_b64, prompt, key):
         r = solve_order3(scene_b64, ref_b64, key)
         return r
     task, eye_n = parse_task(prompt)
+    EXPECT_COUNT[0] = parse_count(prompt)
     mont = montage_b64(scene_b64, scale=float(os.environ.get("MONT_SCALE", "2.6")))
     imgs = ["data:image/jpeg;base64," + mont]
     ru = ref_uri(ref_b64)
     if ru:
         imgs.append(ru)
     base = ("Image 1 is a montage of 8 monster cells; each cell has a big yellow number 0-7 at its top-left "
-            "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: " + (prompt or "") + "\n")
+            "(top row 0 1 2 3, bottom row 4 5 6 7). Image 2 is the reference.\nTask: " + (prompt or "") +
+            ("\nFind ALL matching cells (1 or more)." if EXPECT_COUNT[0] is None
+             else "\nFind EXACTLY %d matching cell%s." % (EXPECT_COUNT[0], "" if EXPECT_COUNT[0] == 1 else "s")))
 
     if task in ("biggest_smallest", "biggest", "smallest"):
         try:

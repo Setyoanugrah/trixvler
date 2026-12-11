@@ -241,7 +241,7 @@ const server = http.createServer(async (req, res) => {
          if (aiOut && aiOut.submit === false) {
            return send(res, 200, { ok: false, gated: true, error: 'low-confidence', detail: aiOut, ms: Date.now() - t0 });
          }
-         if (aiOut && aiOut.ok && Array.isArray(aiOut.points) && aiOut.points.length >= (order3 ? 3 : 2)) {
+         if (aiOut && aiOut.ok && Array.isArray(aiOut.points) && aiOut.points.length >= (order3 ? 3 : 1)) {
            return send(res, 200, { ...aiOut, ms: Date.now() - t0 });
          }
        } catch (e) { /* fall through to CV */ }
