@@ -1318,7 +1318,7 @@ def solve(scene_b64, ref_b64, prompt, key):
                 (mino, _) = cnt.most_common()[-1]
                 cells = [i for i, s in enumerate(shapes) if s == mino]
                 if len(cells) >= 2:
-                    r = finish(cells[:2], task)
+                    r = finish(cells, task)
                     if r:
                         r["raw"] = "shape=%s" % shapes
                         return r
