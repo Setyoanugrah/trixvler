@@ -129,7 +129,7 @@ def parse_task(prompt):
         task = "biggest_smallest"
     elif "biggest" in t or "largest" in t:
         task = "biggest"
-    elif "smallest" in t or "tiniest" in t:
+    elif re.search(r"\b(smallest|tiniest|small)\b", t):
         task = "smallest"
     elif "different body" in t:
         task = "different_body"
@@ -238,7 +238,15 @@ def task_hint(task, prompt):
 def ref_uri(ref_b64):
     if not ref_b64:
         return None
-    mime = "image/jpeg" if ref_b64.startswith("/9j/") else "image/png"
+    raw = base64.b64decode(ref_b64[:64] + "=" * (-len(ref_b64[:64]) % 4))
+    if raw.startswith(b"\xff\xd8"):
+        mime = "image/jpeg"
+    elif raw[:4] == b"RIFF":
+        mime = "image/webp"
+    elif raw.startswith(b"GIF8"):
+        mime = "image/gif"
+    else:
+        mime = "image/png"
     return "data:%s;base64,%s" % (mime, ref_b64)
 
 
@@ -1243,10 +1251,12 @@ def solve(scene_b64, ref_b64, prompt, key):
             sz = [o["area"] for o in OBJS] if OBJS else cv_cell_sizes(scene_b64)
         except Exception:
             sz = None
-        if sz and len(sz) == 8 and max(sz) > 0:
+        n = len(sz) if sz else 0
+        if sz and n >= 3 and max(sz) > 0:
+            med = sorted(sz)[n // 2]
             if task == "biggest_smallest":
-                big = max(range(8), key=lambda i: sz[i])
-                small = min(range(8), key=lambda i: sz[i])
+                big = max(range(n), key=lambda i: sz[i])
+                small = min(range(n), key=lambda i: sz[i])
                 votes = []
                 try:
                     p = base + ('Find the cell with the BIGGEST monster and the cell with the '
@@ -1265,16 +1275,20 @@ def solve(scene_b64, ref_b64, prompt, key):
                         r["raw"] = "cvsizes=%s vision=%s" % (sz, votes)
                         return r
             elif task == "biggest":
-                order = sorted(range(8), key=lambda i: -sz[i])
-                r = finish(order[:2], task)
+                order = sorted(range(n), key=lambda i: -sz[i])
+                r = finish(order[:EXPECT_COUNT[0] or 2], task)
                 if r:
                     r["raw"] = "cvsizes=%s" % sz
                     return r
             else:
-                order = sorted(range(8), key=lambda i: sz[i])
-                r = finish(order[:2], task)
+                small = [i for i in range(n) if sz[i] < med * 0.65]
+                if EXPECT_COUNT[0]:
+                    small = sorted(range(n), key=lambda i: sz[i])[:EXPECT_COUNT[0]]
+                elif not small:
+                    small = [min(range(n), key=lambda i: sz[i])]
+                r = finish(small, task)
                 if r:
-                    r["raw"] = "cvsizes=%s" % sz
+                    r["raw"] = "cvsizes=%s small=%s" % (sz, small)
                     return r
 
     if task == "eyes" and eye_n is not None:

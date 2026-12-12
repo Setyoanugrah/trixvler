@@ -48,6 +48,9 @@ def detect(img_b64):
         mo = cv2.moments(c)
         if not mo["m00"]:
             continue
+        sub = hsv[y:y + bh, x:x + bw]
+        if float((sub[:, :, 2] < 100).mean()) <= 0.003:
+            continue  # flat background blob: no dark outline/eye at all
         raw.append({"cx": mo["m10"] / mo["m00"], "cy": mo["m01"] / mo["m00"],
                     "area": a, "box": (x, y, bw, bh)})
     raw.sort(key=lambda d: -d["area"])
@@ -78,7 +81,7 @@ def detect(img_b64):
     return objs
 
 
-def montage_b64(objs, tile=110, fill=0.82):
+def montage_b64(objs, tile=150, fill=0.82):
     if not objs:
         return None
     cols = 4
