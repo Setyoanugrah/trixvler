@@ -1297,7 +1297,7 @@ def solve(scene_b64, ref_b64, prompt, key):
         if counts and all(isinstance(x, int) for x in counts):
             exact = [i for i, c in enumerate(counts) if c == eye_n]
             cells = exact if len(exact) >= 2 else sorted(range(8), key=lambda i: (abs(counts[i] - eye_n), i))
-            r = finish(cells[:2], task)
+            r = finish(cells, task)
             if r:
                 r["raw"] = "counts=%s" % counts
                 return r
